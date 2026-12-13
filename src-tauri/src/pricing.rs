@@ -57,8 +57,24 @@ pub struct Pricing {
 /// Strip provider path prefix (after last '/') and unify version separators
 /// so "z-ai/glm-5.1", "glm-5p1" and "glm-5.1" all collapse to one key.
 fn normalize_key(s: &str) -> String {
-    let base = s.rsplit('/').next().unwrap_or(s);
-    base.to_lowercase().replace('.', "p")
+    canonical_model_id(s).replace('.', "p")
+}
+
+/// Antigravity effort/Thinking labels select inference settings, not a new
+/// billing model. Keep other providers' names intact.
+pub(crate) fn canonical_model_id(s: &str) -> String {
+    let mut model = bare(s).trim().to_lowercase();
+    if model.starts_with("gemini-") || model.starts_with("claude-") {
+        model = model.replace('_', "-");
+        if model.starts_with("claude-") { model = model.replace('.', "-"); }
+        loop {
+            let suffix = [" (thinking)", "-thinking", "-low", "-medium", "-high", "-xhigh"]
+                .into_iter().find(|suffix| model.ends_with(suffix));
+            let Some(suffix) = suffix else { break };
+            model.truncate(model.len() - suffix.len());
+        }
+    }
+    model
 }
 
 fn bare(s: &str) -> &str {
@@ -146,6 +162,8 @@ impl Pricing {
         // 1. OpenAI official pricing snapshot - inserted first, so it wins on
         //    conflict for OpenAI/Codex model ids.
         p.ingest_openai_official();
+        p.ingest_google_official();
+        p.ingest_anthropic_official();
         // 2. models.dev - fills gaps the official snapshot doesn't cover.
         if let Some(text) = fetch_cached("modelsdev", MODELSDEV_URL, valid_modelsdev) {
             p.ingest_modelsdev(&text);
@@ -171,6 +189,8 @@ impl Pricing {
             norm: HashMap::new(),
         };
         p.ingest_openai_official();
+        p.ingest_google_official();
+        p.ingest_anthropic_official();
         p.ingest_legacy_fallbacks();
         p
     }
@@ -298,6 +318,10 @@ impl Pricing {
             long_cache_read: cr * 2.0,
         };
         let b: &[(&str, ModelPrice)] = &[
+            ("gpt-6.3-astra", tiered(8e-6, 40e-6, 10e-6, 0.4e-6)),
+            ("gpt-6.2-astra", tiered(8e-6, 40e-6, 10e-6, 0.4e-6)),
+            ("gpt-6.2-sol", tiered(2e-6, 10e-6, 2.5e-6, 0.1e-6)),
+            ("gpt-6.1-terra", tiered(1e-6, 5e-6, 1.25e-6, 0.05e-6)),
             ("gpt-6-astra", tiered(10e-6, 50e-6, 12.5e-6, 1e-6)),
             ("gpt-6.1-sol", tiered(2e-6, 10e-6, 2.5e-6, 0.1e-6)),
             ("gpt-6-sol", tiered(2e-6, 10e-6, 2.5e-6, 0.2e-6)),
@@ -326,6 +350,51 @@ impl Pricing {
         }
     }
 
+    fn ingest_google_official(&mut self) {
+        // https://aistudio.google.com/docs/pricing
+        // https://antigravity.google/blog/gemini-3-7-flash-in-google-antigravity/
+        // Standard pricing, checked 2026-12-13. Thinking is included in output.
+        for (model, input, output, cached) in [
+            ("gemini-4-hydrogen", 1.5, 7.5, 0.075),
+            ("gemini-4-neon", 3.0, 15.0, 0.15),
+            ("gemini-4-carbon", 4.0, 20.0, 0.20),
+            ("gemini-4-argon", 4.0, 20.0, 0.20),
+            ("gemini-3.8-flash", 0.75, 3.75, 0.075),
+            ("gemini-3.7-flash", 0.75, 3.75, 0.075),
+            ("gemini-3.6-flash", 0.75, 3.75, 0.075),
+        ] {
+            self.insert(model, ModelPrice {
+                input: input / 1e6, output: output / 1e6,
+                cache_create: input / 1e6, cache_read: cached / 1e6,
+                ..Default::default()
+            });
+        }
+        for model in ["gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools"] {
+            self.insert(model, ModelPrice {
+                input: 2e-6, output: 12e-6, cache_create: 2e-6, cache_read: 0.2e-6,
+                long_context_threshold: 200_000.0,
+                long_input: 4e-6, long_output: 18e-6,
+                long_cache_create: 4e-6, long_cache_read: 0.4e-6,
+            });
+        }
+    }
+
+    fn ingest_anthropic_official(&mut self) {
+        // https://platform.claude.com/docs/en/about-claude/pricing
+        // Standard global API rates, checked 2026-12-13. Cache writes use 5m TTL.
+        // Thinking tokens are already part of the output count in usage logs.
+        for (model, input, output, write, cached) in [
+            ("claude-sonnet-5-5", 2.0, 10.0, 2.5, 0.1),
+            ("claude-opus-5-5", 4.0, 20.0, 5.0, 0.2),
+        ] {
+            self.insert(model, ModelPrice {
+                input: input / 1e6, output: output / 1e6,
+                cache_create: write / 1e6, cache_read: cached / 1e6,
+                ..Default::default()
+            });
+        }
+    }
+
     fn ingest_legacy_fallbacks(&mut self) {
         let mk = |i: f64, o: f64, cc: f64, cr: f64| ModelPrice {
             input: i,
@@ -350,7 +419,18 @@ impl Pricing {
         if let Some(p) = self.exact.get(model) {
             return Some(p);
         }
-        self.norm.get(&normalize_key(model))
+        let key = normalize_key(model);
+        self.norm.get(&key).or_else(|| {
+            // Dated OpenAI snapshots retain the same published family rate.
+            let base = if key.is_ascii() && key.len() >= 11 && key.as_bytes()[key.len() - 11] == b'-'
+                && key[key.len() - 10..].bytes().enumerate().all(|(i, c)|
+                    if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() })
+            { &key[..key.len() - 11] }
+            else if key.is_ascii() && key.len() >= 9 && key.as_bytes()[key.len() - 9] == b'-'
+                && key[key.len() - 8..].bytes().all(|c| c.is_ascii_digit())
+            { &key[..key.len() - 9] } else { &key };
+            self.norm.get(base)
+        })
     }
 
     /// Exact-or-normalized cost in USD. None = no pricing data for this model.
@@ -386,6 +466,16 @@ impl Pricing {
     #[allow(dead_code)]
     pub fn known(&self, model: &str) -> bool {
         self.lookup(model).is_some()
+    }
+
+    pub fn cost_at(&self, model: &str, input: f64, output: f64,
+        cache_create: f64, cache_read: f64, timestamp_ms: i64) -> Option<f64> {
+        let cost = self.cost(model, input, output, cache_create, cache_read)?;
+        // Introductory Flash prices end at 2027-01-01 UTC. Apply the change to
+        // the request date so refreshing prices cannot rewrite old usage.
+        let flash = matches!(canonical_model_id(model).as_str(),
+            "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash");
+        Some(if flash && timestamp_ms >= 1_798_761_600_000 { cost * 2.0 } else { cost })
     }
 }
 
