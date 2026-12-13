@@ -78,13 +78,13 @@ jobs:
           # on first launch, see README "Install on Windows".
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: "CodexScope ${{ github.ref_name }}"
+          releaseName: "TokenScope ${{ github.ref_name }}"
           releaseBody: |
             Menu-bar / system-tray dashboard for Codex token usage, estimated API value, model mix, tool-call activity, and account usage signals.
 
-            **macOS**: download `CodexScope_*_universal.dmg` (Apple Silicon + Intel). Unsigned builds may require right-click → **Open** on first launch.
+            **macOS**: download `TokenScope_*_universal.dmg` (Apple Silicon + Intel). Unsigned builds may require right-click → **Open** on first launch.
 
-            **Windows**: download `CodexScope_*_x64-setup.exe`. Unsigned builds may show SmartScreen on first launch; click **More info → Run anyway** if you trust this repository.
+            **Windows**: download `TokenScope_*_x64-setup.exe`. Unsigned builds may show SmartScreen on first launch; click **More info → Run anyway** if you trust this repository.
           # Publish immediately (not a draft): the asset's public download URL
           # must be live for the Homebrew Cask step below to fetch it and for
           # `brew install` to work.

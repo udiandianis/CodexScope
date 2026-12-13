@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible CodexScope problem.
+description: Report a reproducible TokenScope problem.
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -11,7 +11,7 @@ body:
     id: version
     attributes:
       label: Version or commit
-      description: CodexScope version, release, or commit SHA.
+      description: TokenScope version, release, or commit SHA.
       placeholder: "1.0.2 / main / commit SHA"
     validations:
       required: true
@@ -28,7 +28,7 @@ body:
   - type: dropdown
     id: run-mode
     attributes:
-      label: How are you running CodexScope?
+      label: How are you running TokenScope?
       options:
         - Installed app
         - Locally built app
@@ -56,7 +56,7 @@ body:
       label: Reproduction steps
       description: Include the smallest steps that reproduce the issue.
       placeholder: |
-        1. Open CodexScope
+        1. Open TokenScope
         2. Switch to Week
         3. ...
     validations:

@@ -1,26 +1,36 @@
-# CodexScope
+# TokenScope
+
+Formerly CodexScope. Tracks local Codex and Google Antigravity usage with an All / Codex / Antigravity source selector for live, historical, and custom reports. Existing app identity, caches, and settings are preserved for upgrades.
+
+Antigravity App / CLI records are read from `~/.gemini/antigravity/brain/` and `~/.gemini/antigravity-cli/brain/`. Full transcripts take precedence over their compact duplicate. Requests are deduplicated by session and step; uncached input, cached input, and output are counted separately. No token estimates are inferred from chat text.
+
+Bundled Antigravity prices cover Gemini 4 Hydrogen / Neon / Carbon / Argon, Gemini 3.6 / 3.7 / 3.8 Flash, Gemini 3.1 Pro, and Claude Sonnet 5.5 / Opus 5.5 including Thinking aliases. Standard API rates were checked on 2026-12-13 against [Google](https://aistudio.google.com/docs/pricing) and [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing). Claude uses separate input, output, cache-read and 5-minute cache-write rates. Gemini 3.1 Pro uses its 200K input threshold; the announced Flash price change applies to records from 2027-01-01 UTC. Unknown prices remain explicitly unpriced. Values estimate API token costs, not subscription bills; storage-duration and search surcharges absent from usage logs are not inferred.
+
+Combined / Antigravity lifetime totals use local logs; the Codex account lifetime total is available in the Codex view. Quota and cost-per-percent calculations keep Codex and Antigravity model groups separate.
+
+Antigravity quotas use the official `agy usage --json` command (CLI 1.5.22+) every two minutes without a Windows console. The small selector on the quota card offers Codex, Gemini weekly / five-hour, and Claude/GPT weekly / five-hour limits. Each limit has independent history and uses API-equivalent costs from its matching local model group. Only completed percentage points enter the historical average; the unfinished point is tracked separately. History begins when monitoring starts; failed queries preserve the previous cache rather than assuming 100%.
 
 English · [中文](README-zh.md)
 
-![CodexScope panel](docs/screenshot.png)
+![TokenScope panel](docs/screenshot.png)
 
 A menu-bar / system-tray app for macOS and Windows that shows local Codex token usage, estimated API value, model mix, tool-call activity, account usage stats, and current rate-limit state.
 
 Stack: Tauri 2 + React + TypeScript (frontend) / Rust (data layer).
 
-CodexScope is adapted from [HduSy/tokenscope](https://github.com/HduSy/tokenscope), which is an MIT-licensed dashboard for Claude CLI usage. This project keeps the original desktop shell and visual structure, then replaces the data layer with Codex-specific log parsing and account/rate-limit integrations.
+TokenScope is adapted from [HduSy/tokenscope](https://github.com/HduSy/tokenscope), which is an MIT-licensed dashboard for Claude CLI usage. This project keeps the original desktop shell and visual structure, then replaces the data layer with Codex-specific log parsing and account/rate-limit integrations.
 
 ## What It Does
 
-- Shows today's Codex token count in the menu-bar tooltip / tray label
-- Click to open the panel: Day / Week / Month toggle
+- Shows today's combined local token count in the menu-bar tooltip / tray label
+- Hour / Day / Week / Month / Year reports, earlier periods and custom time ranges
 - Metrics: total tokens, input / cached input / output split, responses, threads, and estimated API value
-- Breakdowns: tokens by model, API value by model, and top Codex tool calls
-- Account profile stats when `codex app-server` data is available: all-time tokens, peak day, longest thread, streaks, top reasoning effort, thread count, and tool runs
-- Rate-limit cards: remaining primary window, weekly window summary, available manual reset credits, and earliest reset-credit expiry when readable
-- Daily activity heatmap across the retained history window
+- Breakdowns: tokens and API value by model, lifetime usage and period peaks with token / dollar units
+- Expanded trend charts for responses, cost, Codex quota, sessions and period peaks
+- Remaining Codex quota and API value per completed percentage point
+- Heatmaps matching the selected period in a fixed area
 - System/dark/light theme switcher
-- One-click dashboard screenshot saved to Desktop
+- Pin the panel above other windows
 - macOS menu-bar popover positioning tuned for notched displays and multi-monitor setups
 
 ## Data Sources
@@ -29,24 +39,25 @@ CodexScope is adapted from [HduSy/tokenscope](https://github.com/HduSy/tokenscop
 | --- | --- |
 | Token usage and tool calls | `~/.codex/sessions/**/rollout-*.jsonl` |
 | Archived sessions | `~/.codex/archived_sessions/*.jsonl` |
+| Antigravity App / CLI usage | `~/.gemini/antigravity/brain/` and `~/.gemini/antigravity-cli/brain/` |
 | Model and reasoning effort | Latest `turn_context` in each rollout JSONL |
 | Account usage summary | `codex app-server --stdio`, method `account/usage/read` |
 | Rate-limit windows | `codex app-server --stdio`, method `account/rateLimits/read` |
 | Manual reset-credit expiry | ChatGPT reset-credit endpoint using local Codex auth, when available |
-| Model prices | OpenAI-published API prices for OpenAI/Codex models, then `models.dev`, LiteLLM, and the bundled snapshot |
+| Model prices | Official OpenAI, Google and Anthropic snapshots, then `models.dev`, LiteLLM and the bundled snapshot |
 | Local cache | `~/Library/Caches/codexscope/` on macOS |
 
-CodexScope is read-only with respect to Codex session logs. It reads local JSONL files and Codex account metadata; it does not edit Codex configuration or session history.
+TokenScope is read-only with respect to Codex session logs. It reads local JSONL files and Codex account metadata; it does not edit Codex configuration or session history.
 
 ## Key Processing
 
 - Incremental ingest reads only appended bytes after the first scan and stores compact events in the app cache
 - The parser tracks `session_meta` and `turn_context` so appended token events keep the correct session, model, and reasoning effort
-- If an incremental read starts in the middle of a file, CodexScope seeds parser state by scanning the already-read prefix for the latest `turn_context`
+- If an incremental read starts in the middle of a file, TokenScope seeds parser state by scanning the already-read prefix for the latest `turn_context`
 - `codex` fallback labels are treated as unknown product-surface labels, not as model names
 - Tool calls are extracted from `response_item` events such as `function_call`, `web_search_call`, `tool_search_call`, and other `*_call` records
 - Day / Week / Month reports are calendar-based and compare against the previous matching period for token and value deltas
-- Account usage from the Codex app server is preferred for all-time profile and daily heatmap totals when available; retained local logs are the fallback
+- Codex account lifetime totals are shown in the Codex view when available; period reports, heatmaps and combined totals use local logs
 - Rate-limit data is cached separately so the dashboard can still display the last known state if a refresh fails
 
 > API value is an estimate based on OpenAI's published API prices for known OpenAI/Codex models, with public third-party price tables used only as fallbacks. ChatGPT/Codex subscription billing and quota behavior may differ.
@@ -68,7 +79,7 @@ Tokens shown in the UI:
 total = input + cached_input + output
 ```
 
-Estimated API value is calculated with the best matching price entry. For OpenAI/Codex models with published OpenAI API pricing, CodexScope uses the standard-processing, short-context API price as the first priority:
+Estimated API value prioritizes official standard-processing rates and applies the published input-context threshold for models with long-context prices:
 
 ```text
 value = input        * price.input
@@ -76,25 +87,25 @@ value = input        * price.input
       + output       * price.output
 ```
 
-Codex logs do not currently expose a separate cache-write bucket in the events this app consumes, so cache creation is kept at zero unless future logs provide it. Long-context, Batch, Flex, Priority, data-residency, and ChatGPT subscription billing may differ from this estimate.
+Codex records without a separate cache-write counter keep that bucket at zero; Antigravity cache-write counters are priced when provided. Batch, Flex, Priority, Fast/Ultrafast, data-residency and subscription billing can differ from standard API-equivalent values.
 
 ## Install
 
-There is no packaged public release yet. For now, build locally from source.
+See [GitHub Releases](https://github.com/udiandianis/CodexScope/releases) for packaged installers, or build locally from source.
 
 ### macOS
 
 ```bash
 pnpm install
 pnpm tauri build
-open src-tauri/target/release/bundle/macos/CodexScope.app
+open src-tauri/target/release/bundle/macos/TokenScope.app
 ```
 
 If macOS blocks the unsigned build, run:
 
 ```bash
-xattr -cr src-tauri/target/release/bundle/macos/CodexScope.app
-open src-tauri/target/release/bundle/macos/CodexScope.app
+xattr -cr src-tauri/target/release/bundle/macos/TokenScope.app
+open src-tauri/target/release/bundle/macos/TokenScope.app
 ```
 
 ### Windows
@@ -149,7 +160,7 @@ src-tauri/src/
 
 ## Attribution & License
 
-CodexScope is based on [HduSy/tokenscope](https://github.com/HduSy/tokenscope). The original project is licensed under the MIT License, and its copyright notice is preserved in [LICENSE](LICENSE).
+TokenScope is based on [HduSy/tokenscope](https://github.com/HduSy/tokenscope). The original project is licensed under the MIT License, and its copyright notice is preserved in [LICENSE](LICENSE).
 
 This adaptation changes the product target from Claude CLI usage to Codex usage, adds Codex account/rate-limit integrations, updates the UI labels and icons, and keeps the source available under the same MIT terms. See [NOTICE](NOTICE) for the attribution note.
 
