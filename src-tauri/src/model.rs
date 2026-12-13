@@ -136,6 +136,16 @@ pub struct ProfileStats {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SourceReports {
+    pub hour: PeriodReport,
+    pub day: PeriodReport,
+    pub week: PeriodReport,
+    pub month: PeriodReport,
+    pub year: PeriodReport,
+    pub profile: ProfileStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Dashboard {
     pub hour: PeriodReport,
     pub day: PeriodReport,
@@ -152,4 +162,8 @@ pub struct Dashboard {
     pub rate_limits: Option<RateLimitSnapshot>,
     #[serde(rename = "quotaTrend")]
     pub quota_trend: Vec<RateLimitHistoryPoint>,
+    #[serde(rename = "sourceReports")]
+    pub source_reports: std::collections::HashMap<String, SourceReports>,
+    #[serde(rename = "antigravityQuotas")]
+    pub antigravity_quotas: Vec<crate::antigravity_usage::Quota>,
 }

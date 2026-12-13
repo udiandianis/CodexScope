@@ -1,4 +1,5 @@
 mod account_usage;
+mod antigravity_usage;
 mod model;
 mod parser;
 mod pricing;
@@ -58,7 +59,7 @@ fn refresh(app: &tauri::AppHandle) {
     if let Some(tray) = app.tray_by_id("main") {
         let label = fmt_tokens_m(dash.today_tokens);
         let _ = tray.set_title(tray_title_for_platform(&label));
-        let _ = tray.set_tooltip(Some(format!("CodexScope · 今日 {}", label)));
+        let _ = tray.set_tooltip(Some(format!("TokenScope · 今日全部 {}", label)));
     }
     check_milestones(app, &dash);
     let _ = app.emit("dashboard-updated", &dash);
@@ -291,7 +292,7 @@ fn show_celebration(app: &tauri::AppHandle) {
                 "confetti",
                 tauri::WebviewUrl::App("confetti.html".into()),
             )
-            .title("CodexScope Celebration")
+            .title("TokenScope Celebration")
             .inner_size(size.width as f64, size.height as f64)
             .decorations(false)
             .transparent(true)
@@ -824,7 +825,7 @@ async fn get_dashboard(app: tauri::AppHandle) -> Dashboard {
         let _ = tray.set_title(tray_title_for_platform(&label));
         // Mirror refresh(): keep the tooltip in sync for Windows, where the
         // title isn't shown next to the icon.
-        let _ = tray.set_tooltip(Some(format!("CodexScope · 今日 {}", label)));
+        let _ = tray.set_tooltip(Some(format!("TokenScope · 今日全部 {}", label)));
     }
     check_milestones(&app, &dash);
     dash
@@ -835,29 +836,34 @@ async fn refresh_dashboard(app: tauri::AppHandle) -> Dashboard {
     // Explicit refresh waits for a fresh official quota snapshot, then returns
     // a dashboard rebuilt from both the new quota and latest local logs.
     let _ = tauri::async_runtime::spawn_blocking(|| {
-        account_usage::force_refresh_rate_limits_cache()
+        let _ = account_usage::force_refresh_rate_limits_cache();
+        antigravity_usage::refresh_cache(true)
     })
     .await;
     get_dashboard(app).await
 }
 
 #[tauri::command]
-async fn get_period_report(period: String, offset: i32) -> PeriodReport {
+async fn get_period_report(period: String, offset: i32, source: Option<String>) -> PeriodReport {
+    let source = source.unwrap_or_else(|| "all".into());
+    let fallback_source = source.clone();
     let fallback_period = period.clone();
-    tauri::async_runtime::spawn_blocking(move || parser::build_period_report(&period, offset))
+    tauri::async_runtime::spawn_blocking(move || parser::build_period_report(&period, offset, &source))
         .await
-        .unwrap_or_else(|_| parser::build_period_report(&fallback_period, offset))
+        .unwrap_or_else(|_| parser::build_period_report(&fallback_period, offset, &fallback_source))
 }
 
 #[tauri::command]
-async fn get_range_report(start_ms: i64, end_ms: i64) -> PeriodReport {
-    tauri::async_runtime::spawn_blocking(move || parser::build_range_report(start_ms, end_ms))
+async fn get_range_report(start_ms: i64, end_ms: i64, source: Option<String>) -> PeriodReport {
+    let source = source.unwrap_or_else(|| "all".into());
+    let fallback_source = source.clone();
+    tauri::async_runtime::spawn_blocking(move || parser::build_range_report(start_ms, end_ms, &source))
         .await
-        .unwrap_or_else(|_| parser::build_range_report(start_ms, end_ms))
+        .unwrap_or_else(|_| parser::build_range_report(start_ms, end_ms, &fallback_source))
 }
 
 /// Save a full-panel screenshot (a `data:image/png;base64,...` URL captured in
-/// the webview) to the user's Desktop as `CodexScope <date> at <time>.png`.
+/// the webview) to the user's Desktop as `TokenScope <date> at <time>.png`.
 /// DOM rasterization sidesteps macOS Screen Recording permission entirely.
 /// Returns the written file path on success.
 #[tauri::command]
@@ -872,7 +878,7 @@ fn save_screenshot(data_url: String) -> Result<String, String> {
 
     let dir =
         dirs::desktop_dir().ok_or_else(|| "could not resolve the Desktop directory".to_string())?;
-    let stamp = chrono::Local::now().format("CodexScope %Y-%m-%d at %H.%M.%S.png");
+    let stamp = chrono::Local::now().format("TokenScope %Y-%m-%d at %H.%M.%S.png");
     let path = dir.join(stamp.to_string());
 
     std::fs::write(&path, &bytes).map_err(|e| format!("failed to write file: {e}"))?;
@@ -1133,7 +1139,7 @@ pub fn run() {
             let mut tray_builder = TrayIconBuilder::with_id("main")
                 .icon(tauri::include_image!("icons/tray-icon.png"))
                 .icon_as_template(false)
-                .tooltip(format!("CodexScope · 今日 {}", label))
+                .tooltip(format!("TokenScope · 今日全部 {}", label))
                 .show_menu_on_left_click(false) // left = toggle panel; non-macOS right = native menu
                 .on_tray_icon_event(move |tray, event| {
                     let app = tray.app_handle();
@@ -1204,7 +1210,7 @@ pub fn run() {
 
             #[cfg(not(target_os = "macos"))]
             {
-                let open_i = MenuItem::with_id(app, "open", "打开 CodexScope", true, None::<&str>)?;
+                let open_i = MenuItem::with_id(app, "open", "打开 TokenScope", true, None::<&str>)?;
                 let refresh_i = MenuItem::with_id(app, "refresh", "刷新", true, None::<&str>)?;
                 // Launch-at-login toggle (a checkbox item). Seeded from the reconciled
                 // preference; clicking it flips the OS registration and persists.
@@ -1289,6 +1295,12 @@ pub fn run() {
                 std::thread::sleep(Duration::from_secs(2 * 60));
             });
 
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                if antigravity_usage::refresh_cache(false) { refresh(&handle); }
+                std::thread::sleep(Duration::from_secs(2 * 60));
+            });
+
             // Background refresh: keep the tray's token count current and push
             // live updates to an open popover. Cheap thanks to incremental ingest.
             let handle = app.handle().clone();
@@ -1305,7 +1317,8 @@ pub fn run() {
                 .map(std::path::PathBuf::from)
                 .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))
             {
-                let roots = vec![codex_home.join("sessions"), codex_home.join("archived_sessions")];
+                let mut roots = vec![codex_home.join("sessions"), codex_home.join("archived_sessions")];
+                roots.extend(store::antigravity_roots().into_iter().filter(|path| path.exists()));
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
                     use notify::{RecursiveMode, Watcher};

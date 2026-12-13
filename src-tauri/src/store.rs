@@ -8,7 +8,7 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -50,6 +50,10 @@ pub struct RawEvent {
 struct Manifest {
     // path -> (size, mtime_ms, byte offset already ingested)
     files: HashMap<String, (u64, i64, u64)>,
+    // Remember unsuccessful repairs until that source changes; genuinely
+    // model-less historical logs should not be reread every refresh.
+    #[serde(default)]
+    model_repairs: HashMap<String, (u64, i64)>,
 }
 
 pub struct Store {
@@ -71,28 +75,26 @@ struct FileState {
 
 fn model_from_log(model: &str) -> String {
     let trimmed = model.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("codex") {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("codex") || trimmed.eq_ignore_ascii_case("unknown") {
         "unknown".to_string()
     } else {
         trimmed.to_string()
     }
 }
 
-fn file_state_from_prefix(path: &Path, offset: u64) -> FileState {
+fn file_state_from_prefix(reader: &mut impl Read, path: &Path, offset: u64) -> std::io::Result<FileState> {
     let mut state = FileState {
         session: session_from_path(path),
         model: "unknown".to_string(),
         effort: String::new(),
     };
     if offset == 0 {
-        return state;
+        return Ok(state);
     }
-    let Ok(f) = fs::File::open(path) else {
-        return state;
-    };
     let mut buf = Vec::new();
-    if f.take(offset).read_to_end(&mut buf).is_err() {
-        return state;
+    reader.take(offset).read_to_end(&mut buf)?;
+    if buf.len() as u64 != offset {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete rollout prefix"));
     }
     for line in buf.split(|&b| b == b'\n') {
         if line.is_empty() {
@@ -103,7 +105,31 @@ fn file_state_from_prefix(path: &Path, offset: u64) -> FileState {
         };
         update_state_from_line(s, &mut state);
     }
-    state
+    Ok(state)
+}
+
+fn restore_unknown_model(cached: &mut RawEvent, recovered: &RawEvent) -> bool {
+    if model_from_log(&cached.model) != "unknown"
+        || model_from_log(&recovered.model) == "unknown"
+        || cached.ts_ms != recovered.ts_ms
+        || cached.in_tok != recovered.in_tok || cached.cc != recovered.cc
+        || cached.cr != recovered.cr || cached.out_tok != recovered.out_tok
+        || cached.id.rsplit(':').next() != recovered.id.rsplit(':').next()
+    {
+        return false;
+    }
+    // Keep the original identity, session, usage and timestamp. Forked logs
+    // can contain parent metadata, so replacing their IDs could double-count.
+    cached.model = recovered.model.clone();
+    cached.effort = recovered.effort.clone();
+    true
+}
+
+fn file_stamp(meta: &fs::Metadata) -> (u64, i64) {
+    let modified = meta.modified().ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64).unwrap_or(0);
+    (meta.len(), modified)
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -124,6 +150,54 @@ fn rollout_roots() -> Vec<PathBuf> {
         return Vec::new();
     };
     vec![home.join("sessions"), home.join("archived_sessions")]
+}
+
+pub fn antigravity_roots() -> Vec<PathBuf> {
+    dirs::home_dir().map(|home| vec![
+        home.join(".gemini/antigravity/brain"),
+        home.join(".gemini/antigravity-cli/brain"),
+    ]).unwrap_or_default()
+}
+
+pub fn matches_source(event: &RawEvent, source: &str) -> bool {
+    match source {
+        "codex" => !event.id.starts_with("ag:"),
+        "antigravity" => event.id.starts_with("ag:"),
+        _ => true,
+    }
+}
+
+fn parse_antigravity_event(line: &str, session: &str, source: &str) -> Option<RawEvent> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("type")?.as_str()? != "PLANNER_RESPONSE" { return None; }
+    let step = value.get("step_index")?.as_u64()?;
+    let ts_ms = DateTime::parse_from_rfc3339(value.get("created_at")?.as_str()?).ok()?.timestamp_millis();
+    // Antigravity's input_tokens excludes cache reads (unlike Codex's
+    // input_tokens). The output counter already includes thinking tokens.
+    let input = value.get("input_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let cached = value.get("cache_read_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let output = value.get("output_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let cache_write = value.get("cache_creation_tokens").or_else(|| value.get("cache_write_tokens"))
+        .or_else(|| value.get("cache_creation_input_tokens"))
+        .and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    if input + cached + cache_write + output <= 0.0 { return None; }
+    let raw_model = value.get("model")?.as_str()?;
+    let model = crate::pricing::canonical_model_id(raw_model);
+    let mut effort = String::new();
+    for suffix in ["-low", "-medium", "-high", "-xhigh"] {
+        if raw_model.ends_with(suffix) {
+            effort = suffix[1..].to_string();
+            break;
+        }
+    }
+    let tools = value.get("tool_calls").and_then(|v| v.as_array()).map(|calls|
+        calls.iter().filter_map(|call| call.get("name").and_then(|v| v.as_str()).map(String::from)).collect()
+    ).unwrap_or_default();
+    Some(RawEvent {
+        ts_ms, session: format!("antigravity:{session}"), model, in_tok: input,
+        cc: cache_write, cr: cached, out_tok: output, tools,
+        id: format!("ag:{session}:{step}"), source: source.to_string(), effort, rate_limit: None,
+    })
 }
 
 fn cache_dir() -> Option<PathBuf> {
@@ -215,8 +289,45 @@ impl Store {
         removed
     }
 
-    pub fn ingest(&mut self) -> bool {
+    fn repair_unknown_models(&mut self) -> bool {
+        let mut pending: HashMap<String, HashMap<i64, Vec<usize>>> = HashMap::new();
+        for (index, event) in self.events.iter().enumerate() {
+            if model_from_log(&event.model) == "unknown" && !event.source.is_empty()
+                && event.in_tok + event.cc + event.cr + event.out_tok > 0.0
+            {
+                pending.entry(event.source.clone()).or_default()
+                    .entry(event.ts_ms).or_default().push(index);
+            }
+        }
         let mut dirty = false;
+        for (source, by_time) in pending {
+            let path = Path::new(&source);
+            let Ok(meta) = fs::metadata(path) else { continue };
+            let stamp = file_stamp(&meta);
+            if self.manifest.model_repairs.get(&source) == Some(&stamp) { continue; }
+            let Ok(mut file) = fs::File::open(path) else { continue };
+            let Ok(mut state) = file_state_from_prefix(&mut file, path, 0) else { continue };
+            let mut complete = true;
+            for line in BufReader::new(file).split(b'\n') {
+                let Ok(line) = line else { complete = false; break };
+                let Ok(text) = std::str::from_utf8(&line) else { continue };
+                let Some(recovered) = parse_line(text, &mut state) else { continue };
+                if let Some(indices) = by_time.get(&recovered.ts_ms) {
+                    for &index in indices {
+                        dirty |= restore_unknown_model(&mut self.events[index], &recovered);
+                    }
+                }
+            }
+            if complete {
+                self.manifest.model_repairs.insert(source, stamp);
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    pub fn ingest(&mut self) -> bool {
+        let mut dirty = self.repair_unknown_models();
         for root in rollout_roots() {
             if !root.exists() {
                 continue;
@@ -257,6 +368,11 @@ impl Store {
                 let Ok(mut f) = fs::File::open(path) else {
                     continue;
                 };
+                // Replay through the same open handle. If the prefix cannot
+                // be read in full, retry later without advancing the offset.
+                let Ok(mut state) = file_state_from_prefix(&mut f, path, offset) else {
+                    continue;
+                };
                 if f.seek(SeekFrom::Start(offset)).is_err() {
                     continue;
                 }
@@ -268,7 +384,6 @@ impl Store {
                     Some(i) => i + 1,
                     None => 0,
                 };
-                let mut state = file_state_from_prefix(path, offset);
                 for line in buf[..process_until].split(|&b| b == b'\n') {
                     if line.is_empty() {
                         continue;
@@ -289,6 +404,46 @@ impl Store {
                 }
                 offset += process_until as u64;
                 self.manifest.files.insert(key, (size, mtime_ms, offset));
+                dirty = true;
+            }
+        }
+        dirty | self.ingest_antigravity()
+    }
+
+    fn ingest_antigravity(&mut self) -> bool {
+        let mut dirty = false;
+        for root in antigravity_roots() {
+            if !root.exists() { continue; }
+            for entry in WalkDir::new(&root).into_iter().filter_map(|entry| entry.ok()) {
+                let path = entry.path();
+                let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+                if name != "transcript_full.jsonl" && name != "transcript.jsonl" { continue; }
+                // Both files contain the same requests; prefer the complete
+                // transcript and never add the compact copy a second time.
+                if name == "transcript.jsonl" && path.with_file_name("transcript_full.jsonl").exists() { continue; }
+                let key = path.to_string_lossy().to_string();
+                let Ok(meta) = fs::metadata(path) else { continue };
+                let (size, stamp) = file_stamp(&meta);
+                if self.manifest.files.get(&key).map(|(len, time, _)| (*len, *time)) == Some((size, stamp)) { continue; }
+                let Some(session) = path.strip_prefix(&root).ok().and_then(|p| p.components().next())
+                    .and_then(|part| part.as_os_str().to_str()) else { continue };
+                let Ok(text) = fs::read_to_string(path) else { continue };
+                // Antigravity can rewrite a step after completion. Upsert by
+                // session + step to update its counters without double-counting.
+                for line in text.lines() {
+                    let Some(event) = parse_antigravity_event(line, session, &key) else { continue };
+                    if let Some(&index) = self.index.get(&event.id) {
+                        let previous = &self.events[index];
+                        if previous.model != event.model || previous.in_tok != event.in_tok
+                            || previous.cc != event.cc || previous.cr != event.cr || previous.out_tok != event.out_tok
+                            || previous.ts_ms != event.ts_ms || previous.tools != event.tools || previous.effort != event.effort
+                        { self.events[index] = event; }
+                    } else {
+                        self.index.insert(event.id.clone(), self.events.len());
+                        self.events.push(event);
+                    }
+                }
+                self.manifest.files.insert(key, (size, stamp, size));
                 dirty = true;
             }
         }
@@ -356,7 +511,14 @@ fn update_state_from_value(v: &serde_json::Value, state: &mut FileState) {
             let Some(payload) = v.get("payload") else {
                 return;
             };
-            if let Some(model) = payload.get("model").and_then(|x| x.as_str()) {
+            let explicit_model = payload.get("model").and_then(|x| x.as_str());
+            let settings_model = payload.get("collaboration_mode")
+                .and_then(|c| c.get("settings"))
+                .and_then(|s| s.get("model")).and_then(|x| x.as_str());
+            if let Some(model) = explicit_model.filter(|m| model_from_log(m) != "unknown")
+                .or_else(|| settings_model.filter(|m| model_from_log(m) != "unknown"))
+                .or(explicit_model)
+            {
                 state.model = model_from_log(model);
             }
             if let Some(effort) = payload

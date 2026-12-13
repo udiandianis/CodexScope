@@ -221,8 +221,8 @@ export function TrendDetail({ title, values, labels, theme, accent, formatValue 
 const DONUT_PALETTE = ["#116DC4", "#238BEF", "#339CFF", "#8DCAFF", "#C5E4FF"];
 const DONUT_OVERFLOW = "#6E7F90";
 
-export function CostDonut({ models, theme, size = 104, thickness = 16 }:
-  { models: ModelStat[]; theme: Theme; size?: number; thickness?: number }) {
+export function CostDonut({ models, totalCost, theme, size = 104, thickness = 16 }:
+  { models: ModelStat[]; totalCost: number; theme: Theme; size?: number; thickness?: number }) {
   const t = theme;
   const [hi, setHi] = useState(-1);
   // Rank by cost (desc) and recolor by that rank — usage from most to least.
@@ -230,7 +230,7 @@ export function CostDonut({ models, theme, size = 104, thickness = 16 }:
     .sort((a, b) => b.cost - a.cost)
     .map((m, i) => ({ ...m, color: i < DONUT_PALETTE.length ? DONUT_PALETTE[i] : DONUT_OVERFLOW }));
   models = ranked;
-  const total = models.reduce((s, m) => s + m.cost, 0) || 1e-9;
+  const modelTotal = models.reduce((s, m) => s + m.cost, 0) || 1e-9;
   const cx = size / 2, cy = size / 2;
   const rOut = (size - 2) / 2, rIn = rOut - thickness;
   // No inter-segment gap: wedges butt together into one continuous solid ring.
@@ -246,13 +246,13 @@ export function CostDonut({ models, theme, size = 104, thickness = 16 }:
     return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${rO} ${rO} 0 ${large} 1 ${x1.toFixed(2)} ${y1.toFixed(2)} L ${x2.toFixed(2)} ${y2.toFixed(2)} A ${rI} ${rI} 0 ${large} 0 ${x3.toFixed(2)} ${y3.toFixed(2)} Z`;
   };
   const wedges = models.map((m, i) => {
-    const frac = m.cost / total;
+    const frac = m.cost / modelTotal;
     const a0 = a + gap / 2, a1 = a + frac * 2 * Math.PI - gap / 2;
     a += frac * 2 * Math.PI;
     return { m, i, d: arc(a0, a1, hi === i ? rOut + 2 : rOut, rIn) };
   });
   const cur = hi >= 0 ? models[hi] : null;
-  const amount = cur ? cur.cost : total;
+  const amount = cur ? cur.cost : totalCost;
   const txt = fmtMoney(amount);
   const avail = (size - 2 - thickness * 2) * 0.98;
   const base = cur ? 15 : 17;
@@ -287,10 +287,10 @@ export function CostDonut({ models, theme, size = 104, thickness = 16 }:
       <div style={{ flex: 1, minWidth: 0 }}>
         {models.map((m, i) => (
           <div key={i} onMouseEnter={() => setHi(i)} onMouseLeave={() => setHi(-1)}
-            style={{ display: "flex", alignItems: "center", gap: 7, padding: "2.5px 0", opacity: hi === -1 || hi === i ? 1 : 0.45, transition: "opacity .14s", cursor: "default", userSelect: "none" }}>
+            title={m.name} style={{ display: "flex", alignItems: "center", gap: 7, padding: models.length > 4 ? "1px 0" : "2.5px 0", opacity: hi === -1 || hi === i ? 1 : 0.45, transition: "opacity .14s", cursor: "default", userSelect: "none" }}>
             <span style={{ width: 7, height: 7, borderRadius: 2, background: m.color, flex: "0 0 auto" }} />
-            <span style={{ font: `500 10.5px ${t.ui}`, color: t.text, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", flex: 1, fontWeight: hi === i ? 600 : 500 }}>{m.name}</span>
-            <span style={{ font: `600 10.5px ${t.mono}`, color: hi === i ? m.color : t.dim, flex: "0 0 auto" }}>{fmtMoney(m.cost)}</span>
+            <span style={{ font: `500 10.5px/${models.length > 4 ? 1.1 : 1.5} ${t.ui}`, color: t.text, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", flex: 1, fontWeight: hi === i ? 600 : 500 }}>{m.name}</span>
+            <span style={{ font: `600 10.5px/${models.length > 4 ? 1.1 : 1.5} ${t.mono}`, color: hi === i ? m.color : t.dim, flex: "0 0 auto" }}>{fmtMoney(m.cost)}</span>
           </div>
         ))}
       </div>

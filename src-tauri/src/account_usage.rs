@@ -281,7 +281,7 @@ fn append_rate_limit_history(rate_limits: &RateLimitSnapshot, timestamp_ms: i64)
 /// Keep high-resolution samples for recent charts, then progressively compact
 /// old history so month/year views remain available without growing the cache
 /// by hundreds of thousands of two-minute samples.
-fn compact_rate_limit_history(points: &mut Vec<RateLimitHistoryPoint>, now: i64) {
+pub(crate) fn compact_rate_limit_history(points: &mut Vec<RateLimitHistoryPoint>, now: i64) {
     const HOUR_MS: i64 = 60 * 60 * 1000;
     const DAY_MS: i64 = 24 * HOUR_MS;
     let raw_cutoff = now - 48 * HOUR_MS;
@@ -440,7 +440,7 @@ fn query_app_server(method: &str, timeout: Duration) -> Result<serde_json::Value
         "params": {
             "clientInfo": {
                 "name": "codexscope",
-                "title": "CodexScope",
+                "title": "TokenScope",
                 "version": env!("CARGO_PKG_VERSION")
             }
         }
@@ -504,7 +504,7 @@ fn query_reset_credit_details() -> Result<ResetCreditDetails, String> {
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("Accept", "application/json")
         .set("originator", "Codex Desktop")
-        .set("User-Agent", "CodexScope");
+        .set("User-Agent", "TokenScope");
     if let Some(account_id) = tokens.account_id.filter(|s| !s.is_empty()) {
         req = req.set("ChatGPT-Account-ID", &account_id);
     }

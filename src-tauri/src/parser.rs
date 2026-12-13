@@ -98,11 +98,13 @@ pub fn build_dashboard() -> Dashboard {
     // Memoized price table (cheap clone); loaded/refreshed off-thread elsewhere
     // so neither parsing nor the network runs while we hold BUILD_LOCK.
     let pricing = Pricing::shared();
-    let events: Vec<Event> = store
-        .events
-        .iter()
-        .map(|r| compute_event(r, &pricing))
-        .collect();
+    let mut codex_events = Vec::new();
+    let mut ag_events = Vec::new();
+    for raw in &store.events {
+        let event = compute_event(raw, &pricing);
+        if crate::store::matches_source(raw, "antigravity") { ag_events.push(event); }
+        else { codex_events.push(event); }
+    }
     let account_usage = crate::account_usage::load_cached();
     let rate_limits = crate::account_usage::load_cached_rate_limits()
         .or_else(|| latest_rate_limits(&store.events));
@@ -123,27 +125,40 @@ pub fn build_dashboard() -> Dashboard {
             });
         }
     }
-    attach_local_cumulative_usage(&events, &mut quota_trend);
+    // Codex quota efficiency must exclude Antigravity usage even in All view.
+    attach_local_cumulative_usage(&codex_events, &mut quota_trend);
     let today = now.date_naive();
-
+    let mut antigravity_quotas = crate::antigravity_usage::load_quotas();
+    for quota in &mut antigravity_quotas {
+        attach_local_cumulative_usage(ag_events.iter().filter(|event|
+            if quota.family == "gemini" { event.model.starts_with("gemini-") }
+            else { event.model.starts_with("claude-") || event.model.starts_with("gpt-") }
+        ), &mut quota.history);
+    }
+    let mut source_reports = HashMap::new();
+    let reports = |items: &[Event], account| SourceReports {
+        hour: report_hour(items, now), day: report_day(items, now),
+        week: report_week(items, now), month: report_month(items, now),
+        year: report_year(items, now), profile: build_profile(items, today, account),
+    };
+    source_reports.insert("codex".to_string(), reports(&codex_events, account_usage.as_ref()));
+    source_reports.insert("antigravity".to_string(), reports(&ag_events, None));
+    // Reuse the owned events for combined reports; do not clone the full Codex
+    // history a second time merely to compute a different source selection.
+    let mut events = codex_events;
+    events.extend(ag_events);
     let hour = report_hour(&events, now);
     let day = report_day(&events, now);
     let week = report_week(&events, now);
     let month = report_month(&events, now);
     let year = report_year(&events, now);
-    let heatmap = build_heatmap(&events, today, account_usage.as_ref());
-    let profile = build_profile(&events, today, account_usage.as_ref());
+    let heatmap = build_heatmap(&events, today, None);
+    let profile = build_profile(&events, today, None);
 
-    // today's displayed tokens (M) for the tray
-    let local_today_tokens: f64 = events
-        .iter()
-        .filter(|e| e.ts.date_naive() == today)
-        .map(|e| (e.input + e.cache + e.output) / 1e6)
-        .sum();
-    let today_tokens = account_usage
-        .as_ref()
-        .and_then(|u| account_tokens_for_day(u, today))
-        .unwrap_or(local_today_tokens);
+    // Share the exact local-calendar-day total shown by the panel, including
+    // cached tokens. Account daily buckets have a separate reporting cadence
+    // and must not replace the tray's "today" value.
+    let today_tokens = day.metrics.total_tokens;
 
     Dashboard {
         hour,
@@ -157,6 +172,8 @@ pub fn build_dashboard() -> Dashboard {
         generated_at: now.to_rfc3339(),
         rate_limits,
         quota_trend,
+        source_reports,
+        antigravity_quotas,
     }
 }
 
@@ -164,13 +181,14 @@ pub fn build_dashboard() -> Dashboard {
 /// as the live dashboard. Negative offsets move backward by one selected unit;
 /// zero is the current period. The cache retains about 760 days, so offsets are
 /// clamped to the available history horizon.
-pub fn build_period_report(period: &str, offset: i32) -> PeriodReport {
+pub fn build_period_report(period: &str, offset: i32, source: &str) -> PeriodReport {
     let _guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let store = load_store();
     let pricing = Pricing::shared();
     let events: Vec<Event> = store
         .events
         .iter()
+        .filter(|raw| crate::store::matches_source(raw, source))
         .map(|raw| compute_event(raw, &pricing))
         .collect();
     let now = Local::now();
@@ -214,7 +232,7 @@ pub fn build_period_report(period: &str, offset: i32) -> PeriodReport {
 /// Build a report for an arbitrary local time range. The selected range is
 /// split into twelve equal buckets and compared with the immediately preceding
 /// range of the same duration, so the delta badges retain their normal meaning.
-pub fn build_range_report(start_ms: i64, end_ms: i64) -> PeriodReport {
+pub fn build_range_report(start_ms: i64, end_ms: i64, source: &str) -> PeriodReport {
     const BUCKET_COUNT: usize = 12;
 
     let _guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -223,6 +241,7 @@ pub fn build_range_report(start_ms: i64, end_ms: i64) -> PeriodReport {
     let events: Vec<Event> = store
         .events
         .iter()
+        .filter(|raw| crate::store::matches_source(raw, source))
         .map(|raw| compute_event(raw, &pricing))
         .collect();
 
@@ -334,9 +353,9 @@ fn range_report(events: &[Event], start_ms: i64, end_ms: i64, bucket_count: usiz
 /// Attach a monotonic local-token counter to every official quota sample. The
 /// frontend can then compare any two samples exactly, including all Token used
 /// while the rounded official percentage stayed unchanged.
-fn attach_local_cumulative_usage(events: &[Event], points: &mut [RateLimitHistoryPoint]) {
+fn attach_local_cumulative_usage<'a>(events: impl IntoIterator<Item = &'a Event>, points: &mut [RateLimitHistoryPoint]) {
     let mut usage_events: Vec<(i64, f64, f64)> = events
-        .iter()
+        .into_iter()
         .map(|event| {
             (
                 event.ts.timestamp_millis(),
@@ -371,8 +390,8 @@ fn compute_event(r: &RawEvent, pricing: &Pricing) -> Event {
     let model = normalize_model(&r.model);
     // price lookup uses the raw (possibly dated) id, then the normalized one
     let cost_opt = pricing
-        .cost(&r.model, r.in_tok, r.out_tok, r.cc, r.cr)
-        .or_else(|| pricing.cost(&model, r.in_tok, r.out_tok, r.cc, r.cr));
+        .cost_at(&r.model, r.in_tok, r.out_tok, r.cc, r.cr, r.ts_ms)
+        .or_else(|| pricing.cost_at(&model, r.in_tok, r.out_tok, r.cc, r.cr, r.ts_ms));
     Event {
         ts,
         session: r.session.clone(),
@@ -428,15 +447,6 @@ fn rate_snapshot(r: &RateLimitEvent) -> RateLimitSnapshot {
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
-}
-
-fn account_tokens_for_day(usage: &AccountUsage, day: chrono::NaiveDate) -> Option<f64> {
-    let key = day.format("%Y-%m-%d").to_string();
-    usage
-        .daily_usage_buckets
-        .iter()
-        .find(|b| b.start_date == key)
-        .map(|b| b.tokens as f64 / 1e6)
 }
 
 fn build_profile(
@@ -620,7 +630,9 @@ impl Agg {
                 ModelStat {
                     vendor: vendor_of(&name).to_string(),
                     tokens: (tok / 1e6 * 100.0).round() / 100.0,
-                    cost: (cost * 100.0).round() / 100.0,
+                    // Round only when rendering; rounding each model first
+                    // makes the sum differ from the report's aggregate cost.
+                    cost,
                     color: if i < PALETTE.len() {
                         PALETTE[i]
                     } else {

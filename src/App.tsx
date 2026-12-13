@@ -73,14 +73,14 @@ function sharePcts(values: number[]): number[] {
   return units.map((u) => u / 10);
 }
 
-function ModelRow({ m, max, theme, share }: { m: ModelStat; max: number; theme: Theme; share: number }) {
+function ModelRow({ m, max, theme, share, compact = false }: { m: ModelStat; max: number; theme: Theme; share: number; compact?: boolean }) {
   // 1-decimal share; whole numbers drop the ".0" (100% not 100.0%).
   const pctStr = share % 1 === 0 ? share.toFixed(0) : share.toFixed(1);
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 9, padding: "5px 0" }}>
+    <div title={m.name} style={{ display: "flex", alignItems: "center", gap: 9, padding: compact ? "1px 0" : "5px 0" }}>
       <span style={{ width: 7, height: 7, borderRadius: 2, background: m.color, flex: "0 0 auto" }} />
       <div style={{ minWidth: 0, flex: "0 0 118px" }}>
-        <div style={{ font: `500 11.5px ${theme.ui}`, color: theme.text, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{m.name}</div>
+        <div style={{ font: `500 ${compact ? "10.5px/1.15" : "11.5px"} ${theme.ui}`, color: theme.text, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{m.name}</div>
       </div>
       <div style={{ flex: 1, height: 5, borderRadius: 3, background: theme.gridLine, overflow: "hidden" }}>
         <div style={{ width: `${(m.tokens / max) * 100}%`, height: "100%", background: m.color, borderRadius: 3 }} />
@@ -550,8 +550,8 @@ function fmtPeakTokens(millions: number) {
 
 // Input/Cached/Output legend: full words by default, abbreviated only
 // when the row would otherwise overflow the available width.
-function SplitLegend({ t, inputM, cacheM, outputM }:
-  { t: Theme; inputM: number; cacheM: number; outputM: number }) {
+function SplitLegend({ t, inputM, cacheM, outputM, dense = false }:
+  { t: Theme; inputM: number; cacheM: number; outputM: number; dense?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(false);
   const key = `${inputM}|${cacheM}|${outputM}`;
@@ -568,11 +568,11 @@ function SplitLegend({ t, inputM, cacheM, outputM }:
   });
   return (
     <div ref={ref} style={{
-      display: "flex", alignItems: "center", gap: 10,
-      font: `500 10px ${t.mono}`, color: t.dim, marginBottom: 14, whiteSpace: "nowrap", overflow: "hidden",
+      display: "flex", alignItems: "center", gap: 10, flexShrink: 0,
+      font: `500 10px/1.3 ${t.mono}`, color: t.dim, marginBottom: dense ? 6 : 14, whiteSpace: "nowrap", overflow: "hidden",
     }}>
       {parts.map((p) => (
-        <span key={p.label}><span style={{ color: p.color }}>●</span> {compact ? p.compact : p.label} {p.value.toFixed(2)}M</span>
+        <span key={p.label}><span style={{ color: p.color }}>●</span> {compact ? p.compact : p.label} {fmtTokens(p.value)}</span>
       ))}
     </div>
   );
@@ -700,7 +700,7 @@ function CustomRangeOverlay({ initialRange, theme, onApply, onClose }: {
         </label>
       </div>
       <div style={{ minHeight: 18, paddingTop: 5, font: `500 9px ${theme.ui}`, color: error ? "#e0795f" : theme.faint }}>
-        {error || "统计来自本机 Codex 日志；费用为 API 等值估算"}
+        {error || "按所选来源读取本机日志；费用为 API 等值估算"}
       </div>
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 7, marginTop: 4 }}>
         <button onClick={onClose} style={{ border: `1px solid ${theme.segBorder}`, borderRadius: 8, padding: "7px 13px",
@@ -900,6 +900,13 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
   // / dismisses and never arms the hide-suppression guard.
   const canDrag = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window && !navigator.userAgent.includes("Macintosh");
   const dragRef = useRef<{ x: number; y: number } | null>(null);
+  const [source, setSource] = useState(() => {
+    const saved = localStorage.getItem("tokenscope-source");
+    return saved === "codex" || saved === "antigravity" ? saved : "all";
+  });
+  const [quotaKey, setQuotaKey] = useState("codex");
+  const scoped = source === "all" ? dash : dash.sourceReports?.[source];
+  const scopedProfile = scoped?.profile;
   const [period, setPeriod] = useState<PeriodKind>("Week");
   const [periodOffset, setPeriodOffset] = useState(0);
   const [historicalReport, setHistoricalReport] = useState<LoadedReport | null>(null);
@@ -910,9 +917,9 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
   const [detailKind, setDetailKind] = useState<TrendKind | null>(null);
   const [peakUnit, setPeakUnit] = useState<"tokens" | "cost">("tokens");
   const [pinned, setPinned] = useState(false);
-  const currentReport: PeriodReport = period === "Hour" ? dash.hour : period === "Day" ? dash.day : period === "Month" ? dash.month : period === "Year" ? dash.year : dash.week;
-  const historicalKey = `${period}:${periodOffset}`;
-  const customKey = customRange ? `${customRange.startMs}:${customRange.endMs}` : "";
+  const currentReport: PeriodReport = (period === "Hour" ? scoped?.hour : period === "Day" ? scoped?.day : period === "Month" ? scoped?.month : period === "Year" ? scoped?.year : scoped?.week) ?? EMPTY_REPORT;
+  const historicalKey = `${source}:${period}:${periodOffset}`;
+  const customKey = customRange ? `${source}:${customRange.startMs}:${customRange.endMs}` : "";
   useEffect(() => {
     if (periodOffset === 0) {
       setHistoricalReport(null);
@@ -923,7 +930,7 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
     let cancelled = false;
     const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     const request = inTauri
-      ? invoke<PeriodReport>("get_period_report", { period, offset: periodOffset })
+      ? invoke<PeriodReport>("get_period_report", { period, offset: periodOffset, source })
       : Promise.reject(new Error("历史统计需要连接本地应用"));
     request.then((report) => {
       if (!cancelled) setHistoricalReport({ key: historicalKey, report });
@@ -932,7 +939,7 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
       console.error("failed to load historical period", error);
     });
     return () => { cancelled = true; };
-  }, [period, periodOffset, dash.generatedAt, !!customRange]);
+  }, [source, period, periodOffset, dash.generatedAt, !!customRange]);
   useEffect(() => {
     if (!customRange) {
       setCustomReport(null);
@@ -942,7 +949,7 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
     let cancelled = false;
     const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     const request = inTauri
-      ? invoke<PeriodReport>("get_range_report", { startMs: customRange.startMs, endMs: customRange.endMs })
+      ? invoke<PeriodReport>("get_range_report", { startMs: customRange.startMs, endMs: customRange.endMs, source })
       : Promise.reject(new Error("时间段统计需要连接本地应用"));
     request.then((report) => {
       if (!cancelled) setCustomReport({ key: customKey, report });
@@ -959,7 +966,7 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
   const M = P.metrics;
   // animated Total tokens: counts up from 0 on each open / period switch;
   // held at 0 while the popover is hidden so it never flashes the final value.
-  const animTotal = useCountUp(M.totalTokens, `${customKey || `${period}:${periodOffset}`}:${openGen}`, active || pinned);
+  const animTotal = useCountUp(M.totalTokens, `${customKey || `${source}:${period}:${periodOffset}`}:${openGen}`, active || pinned);
   const models = P.models;
   // Hide noise: 0% token-share rows, and $0 entries in the cost donut.
   // Show models whose share is at least 0.1% when rounded to 1 decimal; below
@@ -990,7 +997,15 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
     ? { title: `${trendSub}分段热力图`, columns: 6, autoColumns: false, peakSub: "单分段最高 Token" }
     : fixedHeatmapMeta;
   const annualHeatmap = !customRange && period === "Year";
-  const primaryLimit = dash.rateLimits?.primary || null;
+  const agQuotaOptions = dash.antigravityQuotas || [];
+  const effectiveQuotaKey = source === "codex" ? "codex"
+    : source === "antigravity" && quotaKey === "codex" ? agQuotaOptions[0]?.id || "gemini-week" : quotaKey;
+  const agQuota = effectiveQuotaKey === "codex" ? null : agQuotaOptions.find(quota => quota.id === effectiveQuotaKey);
+  const quotaName = effectiveQuotaKey === "codex" ? "Codex"
+    : `${agQuota?.family === "claude" ? "Claude" : "Gemini"}${agQuota?.windowMinutes === 300 ? "5h" : "周"}`;
+  const quotaHistory = effectiveQuotaKey === "codex" ? dash.quotaTrend || [] : agQuota?.history || [];
+  const primaryLimit = effectiveQuotaKey === "codex" ? dash.rateLimits?.primary || null : agQuota
+    ? { usedPercent: 100 - agQuota.remainingPercent, windowMinutes: agQuota.windowMinutes, resetsAt: agQuota.resetsAt } : null;
   const primaryRemaining = primaryLimit ? remainingPct(primaryLimit.usedPercent) : 0;
   const visibleBucketCount = customRange ? P.series.length : periodOffset === 0 ? activeBucketCount(period, dash.generatedAt) : P.series.length;
   const stagePeak = reportPeaks(P, visibleBucketCount);
@@ -999,8 +1014,8 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
   const sessionTrendValues = (P.sessionTrend || []).slice(0, visibleBucketCount);
   const peakTrendValues = P.series.slice(0, visibleBucketCount).map((point) => point.input + point.cache + point.output);
   const quotaPeriod = customRange ? customRangePeriod(customRange) : period;
-  const quotaTrendData = quotaPeriodTrend(dash.quotaTrend || [], quotaPeriod, viewGeneratedAt, visibleBucketCount, customRange?.startMs);
-  const quotaEfficiencyData = quotaEfficiency(dash.quotaTrend || [], quotaPeriod, viewGeneratedAt, customRange?.startMs);
+  const quotaTrendData = quotaPeriodTrend(quotaHistory, quotaPeriod, viewGeneratedAt, visibleBucketCount, customRange?.startMs);
+  const quotaEfficiencyData = quotaEfficiency(quotaHistory, quotaPeriod, viewGeneratedAt, customRange?.startMs);
   const historicalQuotaAvailable = quotaTrendData.values.some((value) => value != null);
   const isCurrentFixedPeriod = !customRange && periodOffset === 0;
   const displayedRemaining = isCurrentFixedPeriod
@@ -1072,7 +1087,7 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
         }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <TokenGlyph color={t.accent} size={16} />
-            <span style={{ font: `600 13px ${t.ui}`, color: t.text, letterSpacing: ".01em" }}>CodexScope</span>
+            <span style={{ font: `600 13px ${t.ui}`, color: t.text, letterSpacing: ".01em" }}>TokenScope</span>
           </div>
           <div data-no-drag="" style={{ display: "flex", alignItems: "center", gap: 7, cursor: "default" }}>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
@@ -1098,7 +1113,15 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
         {/* hero */}
         <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", marginBottom: 10 }}>
           <div>
-            <div style={{ font: `500 10px ${t.ui}`, color: t.dim, letterSpacing: ".04em" }}>Token 总量 · {trendSub}</div>
+            <div style={{ display: "flex", alignItems: "center", gap: 5, font: `500 10px ${t.ui}`, color: t.dim }}>
+              <select data-no-drag="" aria-label="统计来源" value={source} onChange={(event) => {
+                setSource(event.target.value); setDetailKind(null);
+                localStorage.setItem("tokenscope-source", event.target.value);
+              }} style={{ maxWidth: 92, border: 0, padding: 0, background: t.card, color: t.dim, font: "inherit", cursor: "pointer" }}>
+                <option value="all">全部</option><option value="codex">Codex</option><option value="antigravity">Antigravity</option>
+              </select>
+              <span>Token · {trendSub}</span>
+            </div>
             <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginTop: 3 }}>
               <span style={{ font: `600 30px ${t.mono}`, color: t.text, letterSpacing: "-.01em" }}>{animTotal >= 1000 ? (animTotal / 1000).toFixed(2) : animTotal.toFixed(2)}<span style={{ font: `500 15px ${t.mono}`, color: t.dim, marginLeft: 2 }}>{animTotal >= 1000 ? "B" : "M"}</span></span>
               {Math.round(M.deltaTokens) !== 0 && <Delta v={M.deltaTokens} theme={t} />}
@@ -1118,19 +1141,19 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
             <div style={{ flexGrow: Math.max(M.outputTokens, 1e-6), flexBasis: 0, minWidth: 4, background: t.accentSoft }} />
           </>}
         </div>
-        <SplitLegend t={t} inputM={M.inputTokens} cacheM={M.cacheTokens} outputM={M.outputTokens} />
+        <SplitLegend t={t} inputM={M.inputTokens} cacheM={M.cacheTokens} outputM={M.outputTokens} dense={annualHeatmap} />
         {/* bar chart */}
         <BarChart data={P.series} theme={t} height={annualHeatmap ? 76 : 84} />
-        <SectionRule t={t} m={annualHeatmap ? "12px 0 8px" : "14px 0 10px"} />
+        <SectionRule t={t} m={annualHeatmap ? "8px 0 6px" : "14px 0 10px"} />
         {/* models */}
         <div style={{ marginBottom: 4 }}><Label t={t}>各模型 Token</Label></div>
         {tokenModels.length === 0 && <div style={{ font: `500 10.5px ${t.mono}`, color: t.faint, padding: "4px 0" }}>此周期暂无用量</div>}
-        {tokenModels.map((m, i) => <ModelRow key={i} m={m} max={maxM} theme={t} share={tokenShares[i]} />)}
-        <SectionRule t={t} m="10px 0 10px" />
+        {tokenModels.map((m, i) => <ModelRow key={i} m={m} max={maxM} theme={t} share={tokenShares[i]} compact={tokenModels.length > 4} />)}
+        <SectionRule t={t} m={annualHeatmap ? "8px 0 6px" : "10px 0 10px"} />
         {/* estimated API value donut */}
         <div style={{ marginBottom: 8 }}><Label t={t}>各模型 API 等值费用</Label></div>
         {costModels.length > 0
-          ? <CostDonut models={costModels} theme={t} size={annualHeatmap ? 92 : 100} thickness={annualHeatmap ? 14 : 15} />
+          ? <CostDonut models={costModels} totalCost={M.cost} theme={t} size={annualHeatmap ? 92 : 100} thickness={annualHeatmap ? 14 : 15} />
           : <div style={{ font: `500 10.5px ${t.mono}`, color: t.faint }}>—</div>}
         {unpricedModels.length > 0 && (
           <div style={{ marginTop: 9, font: `500 9.5px/1.5 ${t.mono}`, color: t.faint }}>
@@ -1138,7 +1161,7 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
             <span style={{ color: t.dim }}>{unpricedModels.map((m) => m.name).join(", ")}</span>
           </div>
         )}
-        <SectionRule t={t} m={annualHeatmap ? "10px 0 10px" : "12px 0 12px"} />
+        <SectionRule t={t} m={annualHeatmap ? "7px 0 7px" : "12px 0 12px"} />
         {/* footer stats */}
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
           <MiniStat label="响应次数" value={fmtInt(M.requests)} sub={`${M.sessions} 个会话`} theme={t}
@@ -1150,17 +1173,27 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
             <Sparkline values={costTrendValues.length ? costTrendValues : [0, 0]} theme={t} width={52} height={20} accent={t.accent} />
           </MiniStat>
           {primaryLimit && (
-            <MiniStat label={`剩余额度 · ${!isCurrentFixedPeriod && !historicalQuotaAvailable ? "无历史额度" : quotaEfficiencyLabel}`} value={displayedRemaining == null ? "—" : `${Math.round(displayedRemaining)}%`} sub={trendSub} theme={t} accent={(displayedRemaining ?? 100) <= 20 ? "#e0795f" : t.accent}
+            <MiniStat label={`${quotaName} · ${!isCurrentFixedPeriod && !historicalQuotaAvailable ? "无历史额度" : quotaEfficiencyLabel}`}
+              labelExtra={source !== "codex" && agQuotaOptions.length > 0 ? <select data-no-drag="" aria-label="额度来源与窗口"
+                title={`额度来源：${effectiveQuotaKey === "codex" ? "Codex" : agQuota?.label || "Antigravity"}`}
+                value={effectiveQuotaKey} onClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}
+                onChange={event => { setQuotaKey(event.target.value); setDetailKind(null); }}
+                style={{ width: 14, minWidth: 14, padding: 0, border: 0, background: t.gridLine, color: t.dim, font: `500 9px ${t.ui}`, cursor: "pointer" }}>
+                {source === "all" && <option value="codex">Codex</option>}
+                {agQuotaOptions.map(quota => <option key={quota.id} value={quota.id}>{quota.label}</option>)}
+              </select> : undefined}
+              value={displayedRemaining == null ? "—" : `${Math.round(displayedRemaining)}%`} sub={trendSub} theme={t} accent={(displayedRemaining ?? 100) <= 20 ? "#e0795f" : t.accent}
               onClick={() => setDetailKind("quota")}>
               <Sparkline values={quotaSparkValues} theme={t} width={52} height={20} accent={(displayedRemaining ?? 100) <= 20 ? "#e0795f" : t.accent} />
             </MiniStat>
           )}
+          {!primaryLimit && source === "antigravity" && <MiniStat label="Antigravity 额度" value="—" sub="暂未读取到额度" theme={t} />}
           <MiniStat label="会话数" value={fmtInt(M.sessions)} sub={trendSub} theme={t} accent={t.accent}
             onClick={() => setDetailKind("sessions")}>
             <Sparkline values={sessionTrendValues.length ? sessionTrendValues : [0, 0]} theme={t} width={52} height={20} accent={t.accent} />
           </MiniStat>
-          {dash.profile && <>
-            <MiniStat label="累计 Token" value={fmtProfileTokens(dash.profile.cumulativeTokens)} sub={dash.profile.source === "account" ? "账户累计" : "本地日志"} theme={t} />
+          {scopedProfile && <>
+            <MiniStat label="累计 Token" value={fmtProfileTokens(scopedProfile.cumulativeTokens)} sub={scopedProfile.source === "account" ? "Codex 账户累计" : "本机累计"} theme={t} />
             <MiniStat label="阶段峰值" labelExtra={<span data-no-drag="" style={{ display: "inline-flex", padding: 1, borderRadius: 4, background: t.segBg, border: `1px solid ${t.segBorder}` }}>
                 {(["tokens", "cost"] as const).map((unit) => <button key={unit} onClick={(event) => { event.stopPropagation(); setPeakUnit(unit); }}
                   aria-label={unit === "tokens" ? "显示 Token 峰值" : "显示费用峰值"}
@@ -1174,8 +1207,8 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
           </>}
         </div>
         {/* heatmap */}
-        <SectionRule t={t} m="10px 0 9px" />
-        <div style={{ flex: annualHeatmap ? "0 0 80px" : "1 1 0", minHeight: 0 }}>
+        <SectionRule t={t} m={annualHeatmap ? "6px 0 6px" : "10px 0 9px"} />
+        <div style={{ flex: annualHeatmap ? "0 0 80px" : "1 1 0", minHeight: annualHeatmap ? 80 : 0, marginTop: annualHeatmap ? "auto" : undefined }}>
           <Heatmap data={P.series} columns={heatmapMeta.columns} autoColumns={heatmapMeta.autoColumns} title={heatmapMeta.title} theme={t} accent={t.accent} showRange={!annualHeatmap} />
         </div>
         </> : <div role="status" aria-live="polite" style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center",
@@ -1405,7 +1438,7 @@ function TrendWindow({ kind, period }: { kind: "requests" | "cost"; period: Tren
           <div style={{ font: `700 22px ${t.display}`, color: t.text }}>{title}</div>
           <div style={{ marginTop: 5, font: `500 11px ${t.mono}`, color: t.dim }}>{periodName} · 数据每30秒自动更新</div>
         </div>
-        <div style={{ font: `600 12px ${t.mono}`, color: t.accent }}>CodexScope</div>
+        <div style={{ font: `600 12px ${t.mono}`, color: t.accent }}>TokenScope</div>
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 10, marginBottom: 14 }}>
         {summary.map((s) => <div key={s.label} style={{ padding: "12px 14px", borderRadius: 11, background: t.segBg, border: `1px solid ${t.segBorder}` }}>
