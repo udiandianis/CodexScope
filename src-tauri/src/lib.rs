@@ -1,5 +1,6 @@
 mod account_usage;
 mod antigravity_usage;
+mod background_process;
 mod model;
 mod parser;
 mod pricing;

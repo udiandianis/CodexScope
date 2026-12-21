@@ -4,7 +4,6 @@ use crate::model::RateLimitHistoryPoint;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
@@ -48,15 +47,13 @@ fn cli_path() -> Option<PathBuf> {
 }
 
 fn query() -> Result<Vec<Quota>, ()> {
-    let mut command = Command::new(cli_path().ok_or(())?);
-    command.args(["usage", "--json"]).stdin(Stdio::null())
-        .stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = command.spawn().map_err(|_| ())?;
+    // The CLI's updater can launch a detached console outside our ConPTY.
+    // Quota reads must not trigger CLI maintenance. This override is inherited
+    // only by this query and does not change normal Antigravity launches.
+    let mut child = crate::background_process::spawn_with_env(cli_path().ok_or(())?.as_os_str(),
+        &["usage", "--json"], &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")])
+        .map_err(|_| ())?;
+    drop(child.stdin.take());
     let mut stdout = child.stdout.take().ok_or(())?;
     let (send, recv) = mpsc::channel();
     std::thread::spawn(move || {

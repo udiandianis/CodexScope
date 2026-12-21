@@ -1,6 +1,6 @@
 [package]
 name = "codexscope"
-version = "1.1.0"
+version = "1.1.2"
 description = "Menu-bar dashboard for local Codex usage"
 authors = ["poer2023"]
 license = "MIT"
@@ -29,6 +29,9 @@ walkdir = "2"
 # watch ~/.codex rollout logs so the dashboard refreshes within ~1s of a write
 notify = "6"
 tauri-plugin-single-instance = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Console"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-nspanel = { path = "D:/CodexScope-deps/tauri-nspanel-18ffb9a201fbf6fedfaa382fd4b92315ea30ab1a" }

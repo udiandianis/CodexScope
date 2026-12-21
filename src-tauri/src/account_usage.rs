@@ -4,9 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,8 +12,6 @@ const REFRESH_RETRY_MS: i64 = 2 * 60 * 1000;
 const RATE_LIMIT_REFRESH_RETRY_MS: i64 = 2 * 60 * 1000;
 const RATE_LIMIT_HISTORY_RETENTION_MS: i64 = 400 * 24 * 60 * 60 * 1000;
 const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static LAST_REFRESH_ATTEMPT_MS: AtomicI64 = AtomicI64::new(0);
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 static LAST_RATE_LIMIT_REFRESH_ATTEMPT_MS: AtomicI64 = AtomicI64::new(0);
@@ -323,62 +318,41 @@ fn codex_bin() -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_codex_cmd() -> PathBuf {
+fn windows_codex_binary() -> Option<PathBuf> {
+    let mut roots = Vec::new();
     if let Some(p) = std::env::var_os("CODEX_BINARY") {
-        return PathBuf::from(p);
-    }
-    let mut where_command = Command::new("where.exe");
-    where_command.creation_flags(CREATE_NO_WINDOW);
-    if let Ok(output) = where_command.arg("codex.cmd").output() {
-        if output.status.success() {
-            if let Some(line) = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-            {
-                return PathBuf::from(line);
-            }
+        let path = PathBuf::from(p);
+        if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("exe")) && path.is_file() {
+            return Some(path);
         }
+        if let Some(parent) = path.parent() { roots.push(parent.to_path_buf()); }
     }
-    PathBuf::from("codex.cmd")
+    if let Some(path) = std::env::var_os("PATH") { roots.extend(std::env::split_paths(&path)); }
+    if let Some(data) = dirs::data_dir() { roots.push(data.join("npm")); }
+    let triple = if cfg!(target_arch = "aarch64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" };
+    let platform = if cfg!(target_arch = "aarch64") { "codex-win32-arm64" } else { "codex-win32-x64" };
+    // Locate the native npm payload without starting where.exe, cmd.exe or a
+    // Node wrapper. Modern npm and legacy vendor layouts are both supported.
+    for root in roots {
+        let candidates = [
+            root.join(format!("node_modules/@openai/codex/node_modules/@openai/{platform}/vendor/{triple}/bin/codex.exe")),
+            root.join(format!("node_modules/@openai/{platform}/vendor/{triple}/bin/codex.exe")),
+            root.join(format!("node_modules/@openai/codex/vendor/{triple}/codex/codex.exe")),
+            root.join(format!("node_modules/@openai/codex/vendor/{triple}/bin/codex.exe")),
+            root.join("codex.exe"),
+        ];
+        if let Some(path) = candidates.into_iter().find(|path| path.is_file()) { return Some(path); }
+    }
+    None
 }
 
-fn app_server_command() -> Command {
+fn spawn_app_server() -> std::io::Result<crate::background_process::Child> {
     #[cfg(target_os = "windows")]
-    {
-        // npm installs Codex as codex.cmd on Windows. Launch its JavaScript
-        // entrypoint with node.exe directly: std::process::Command cannot run a
-        // batch script, cmd.exe quoting is brittle, and the Microsoft Store
-        // package's private codex.exe is not executable by external apps.
-        let script = windows_codex_cmd();
-        if let Some(parent) = script.parent() {
-            let entry = parent
-                .join("node_modules")
-                .join("@openai")
-                .join("codex")
-                .join("bin")
-                .join("codex.js");
-            if entry.exists() {
-                let mut command = Command::new("node.exe");
-                command.creation_flags(CREATE_NO_WINDOW);
-                command.arg(entry).args(["app-server", "--stdio"]);
-                return command;
-            }
-        }
-
-        // Last-resort compatibility path for non-npm wrappers.
-        let invocation = format!("\"{}\" app-server --stdio", script.display());
-        let mut command = Command::new("cmd.exe");
-        command.creation_flags(CREATE_NO_WINDOW);
-        command.args(["/D", "/S", "/C", invocation.as_str()]);
-        command
-    }
+    let program = windows_codex_binary().ok_or_else(|| std::io::Error::new(
+        std::io::ErrorKind::NotFound, "native Codex executable not found"))?;
     #[cfg(not(target_os = "windows"))]
-    {
-        let mut command = Command::new(codex_bin());
-        command.args(["app-server", "--stdio"]);
-        command
-    }
+    let program = codex_bin();
+    crate::background_process::spawn(program.as_os_str(), &["app-server", "--stdio"])
 }
 
 fn wait_for_response(
@@ -411,11 +385,7 @@ fn wait_for_response(
 }
 
 fn query_app_server(method: &str, timeout: Duration) -> Result<serde_json::Value, String> {
-    let mut child = app_server_command()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+    let mut child = spawn_app_server()
         .map_err(|e| format!("failed to start codex app-server: {e}"))?;
 
     let mut stdin = child

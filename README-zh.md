@@ -8,6 +8,8 @@ TokenScope 是一个 macOS 菜单栏 / Windows 系统托盘应用，用来查看
 
 原名 CodexScope。为兼容升级，应用标识、缓存目录及设置键仍沿用旧名称，历史记录无需迁移。“全部”和 Antigravity 的累计值来自本机日志，Codex 的账户累计仍来自账户接口。
 
+Windows 后台查询直接执行原生 CLI，并连接无窗口的伪终端（ConPTY），避免 Windows Terminal 接管控制台时闪窗。查询协议使用独立原始管道，不混入终端转义序列；Antigravity 只读查询单独跳过 CLI 自更新，避免额外拉起更新终端，不修改用户的 CLI 配置。自动额度查询仍每两分钟运行一次。自定义 Codex 安装可通过 `CODEX_BINARY` 指向原生 `codex.exe`。
+
 Antigravity 额度通过官方 `agy usage --json` 读取（CLI 1.5.22 或更新版本），每两分钟后台刷新，Windows 查询不弹出控制台。额度卡片右侧的小箭头可选择 Codex、Gemini 周 / 5 小时、Claude/GPT 周 / 5 小时。每组独立保存额度历史，只用该来源、该模型组的本机 API 等值费用计算“已完成 1% 均值”；当前未完成部分单独累计，不计入均值分母。额度趋势沿用时 / 日 / 周 / 月 / 年及自定义区间。首次接入之前的额度历史不可恢复，接口不可用时保留上次结果，不假设为 100%。
 
 Antigravity App 日志读取 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl`，CLI 日志读取 `~/.gemini/antigravity-cli/brain/`。完整日志存在时跳过重复的 `transcript.jsonl`；按会话和 step 去重，保留输入、缓存、输出（已含思考）Token 的原始计数。只有旧版聊天文本而没有用量字段的记录不会被猜测计费。
