@@ -14,7 +14,13 @@ Antigravity 额度通过官方 `agy usage --json` 读取（CLI 1.5.22 或更新�
 
 Antigravity App 日志读取 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl`，CLI 日志读取 `~/.gemini/antigravity-cli/brain/`。完整日志存在时跳过重复的 `transcript.jsonl`；按会话和 step 去重，保留输入、缓存、输出（已含思考）Token 的原始计数。只有旧版聊天文本而没有用量字段的记录不会被猜测计费。
 
-内置 Antigravity 模型价格覆盖 Gemini 4 Hydrogen / Neon / Carbon / Argon、Gemini 3.6 / 3.7 / 3.8 Flash、Gemini 3.1 Pro，以及 Claude Sonnet 5.5 / Opus 5.5（含 Thinking 名称）。价格核对日期为 2026-12-13，分别采用 [Google](https://aistudio.google.com/docs/pricing) 和 [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) 公布的标准 API 美元价格；Claude 区分普通输入、输出、缓存读取及 5 分钟缓存写入。Gemini 3.1 Pro 按单次完整输入是否超过 200K 使用对应价格，Flash 在 2027-01-01 起按已公布的新价计算新记录。未公开价格的模型明确标记为费用未知。此处是 API 等值估算，不是 Antigravity 订阅账单；日志未提供的缓存存储时长、搜索附加费不作推算。
+内置 Antigravity 模型价格覆盖 Gemini 4 Hydrogen / Neon / Carbon / Argon、Gemini 3.6 / 3.7 / 3.8 Flash、Gemini 3.1 Pro，以及 Claude Sonnet / Opus 5.6、5.5、5，Haiku 5.5，Fable / Mythos 5.2、5.1、5 和 Claude 4 系列。Claude 的 API ID、点号版本、下划线版本和 Thinking 显示名会映射到同一计费模型；价格覆盖不代表这些模型在 Antigravity 中均已开放。
+
+采用 [Google](https://aistudio.google.com/docs/pricing)（核对于 2026-12-13）和 [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing)（核对于 2026-12-26）公布的标准 API 美元价格。Claude 区分普通输入、输出、缓存读取及 5 分钟缓存写入；思考 Token 已包含在输出中，不重复计费。Haiku 5.5 按单次完整输入（含缓存读写）是否超过 100K 分档，其他 Claude 4.6 及更新模型在完整上下文内采用标准价。Gemini 3.1 Pro 按单次完整输入是否超过 200K 使用对应价格，Flash 在 2027-01-01 起按已公布的新价计算新记录。未公开价格的模型明确标记为费用未知。此处是 API 等值估算，不是 Antigravity 订阅账单；日志未提供的缓存 TTL、加速模式、区域、搜索等附加信息不作推算。
+
+Fast / Priority 逐条读取日志中的 `service_tier`、`serviceTier`、`speed`、`usage.speed` 及明确的 `fast_mode` 标记，响应实际档位优先于请求或回合设置；回退到 Standard 的请求按标准价计算。OpenAI Fast / Priority、Claude Fast、Gemini Priority 分别使用对应模型的公开价格，输入、输出、缓存及长上下文分别计算；不把 Thinking、High、Flash 或当前客户端设置当作历史 Fast 标记。OpenAI Ultrafast 按请求日期应用已公布的促销截止规则。Anthropic Priority Tier 与 Fast 不混同。缺少相应档位价格的请求不计入已知费用，并在面板提示；缺少标记时保留标准价估算。升级会从仍存在的原始日志回填历史标记，不删除缺失原日志的缓存记录。
+
+Codex 还会只读查询 `$CODEX_HOME/logs_*.sqlite`（默认 `~/.codex`）的 `feedback_tags`，按会话 ID 与回合 ID 精确关联 `service_tier`，补充 JSONL 缺少的档位并回填可匹配的历史费用。诊断库中的档位是该回合的请求档位，仍属于 API 等值估算；源日志中明确的响应或请求档位优先。同一回合存在冲突档位时不推断，功能可用开关不作为 Fast 依据。增量读取包含 WAL 中的已提交记录，不启动外部进程、不修改 Codex 数据；已保存的匹配结果在诊断日志轮换后保留，数据库暂不可读时下次重试，无法关联的历史记录维持原估算。
 
 技术栈：Tauri 2 + React + TypeScript 前端，Rust 数据层。
 

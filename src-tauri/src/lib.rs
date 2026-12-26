@@ -5,6 +5,7 @@ mod billing;
 mod model;
 mod parser;
 mod pricing;
+mod runtime_billing;
 mod store;
 
 use model::{Dashboard, PeriodReport};

@@ -1157,7 +1157,7 @@ function Panel({ dash, dark, themePref, onToggleTheme, onRefresh, openGen, activ
           : <div style={{ font: `500 10.5px ${t.mono}`, color: t.faint }}>—</div>}
         {unpricedModels.length > 0 && (
           <div style={{ marginTop: 9, font: `500 9.5px/1.5 ${t.mono}`, color: t.faint }}>
-            {unpricedModels.length} 个模型缺少价格数据（未计入费用）：{" "}
+            {unpricedModels.length} 个模型存在未定价请求（含服务档位）：{" "}
             <span style={{ color: t.dim }}>{unpricedModels.map((m) => m.name).join(", ")}</span>
           </div>
         )}

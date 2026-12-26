@@ -6,7 +6,7 @@
 // and persist that compact event stream in the app cache.
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -42,6 +42,12 @@ pub struct RawEvent {
     pub source: String,
     #[serde(default)]
     pub effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier_source: Option<crate::billing::TierSource>,
     #[serde(default)]
     pub rate_limit: Option<RateLimitEvent>,
 }
@@ -54,12 +60,21 @@ struct Manifest {
     // model-less historical logs should not be reread every refresh.
     #[serde(default)]
     model_repairs: HashMap<String, (u64, i64)>,
+    // Replay old sources once to recover speed markers without discarding
+    // cached usage whose source file has since been archived or removed.
+    #[serde(default)]
+    billing_backfilled: HashSet<String>,
+    #[serde(default)]
+    turn_backfilled: HashSet<String>,
+    #[serde(default)]
+    runtime_billing: crate::runtime_billing::RuntimeBilling,
 }
 
 pub struct Store {
     pub events: Vec<RawEvent>,
     index: HashMap<String, usize>,
     manifest: Manifest,
+    events_dirty: bool,
 }
 
 // v104 publishes the Codex-specific event schema: tool calls are stored in
@@ -69,8 +84,12 @@ const STORE_VERSION: u32 = 105;
 #[derive(Clone)]
 struct FileState {
     session: String,
+    turn_id: String,
     model: String,
     effort: String,
+    session_tier: Option<String>,
+    service_tier: Option<String>,
+    response_tier: Option<String>,
 }
 
 fn model_from_log(model: &str) -> String {
@@ -85,8 +104,12 @@ fn model_from_log(model: &str) -> String {
 fn file_state_from_prefix(reader: &mut impl Read, path: &Path, offset: u64) -> std::io::Result<FileState> {
     let mut state = FileState {
         session: session_from_path(path),
+        turn_id: String::new(),
         model: "unknown".to_string(),
         effort: String::new(),
+        session_tier: None,
+        service_tier: None,
+        response_tier: None,
     };
     if offset == 0 {
         return Ok(state);
@@ -103,7 +126,7 @@ fn file_state_from_prefix(reader: &mut impl Read, path: &Path, offset: u64) -> s
         let Ok(s) = std::str::from_utf8(line) else {
             continue;
         };
-        update_state_from_line(s, &mut state);
+        let _ = parse_line(s, &mut state);
     }
     Ok(state)
 }
@@ -196,6 +219,8 @@ fn parse_antigravity_event(line: &str, session: &str, source: &str) -> Option<Ra
     Some(RawEvent {
         ts_ms, session: format!("antigravity:{session}"), model, in_tok: input,
         cc: cache_write, cr: cached, out_tok: output, tools,
+        service_tier: crate::billing::from_value(&value),
+        turn_id: String::new(), service_tier_source: None,
         id: format!("ag:{session}:{step}"), source: source.to_string(), effort, rate_limit: None,
     })
 }
@@ -221,6 +246,7 @@ impl Store {
     pub fn load() -> Self {
         let mut events: Vec<RawEvent> = Vec::new();
         let mut manifest = Manifest::default();
+        let mut events_dirty = true;
         if let Some(dir) = cache_dir() {
             let version_ok = fs::read_to_string(dir.join("version"))
                 .ok()
@@ -236,6 +262,7 @@ impl Store {
                 if let (Some(e), Some(m)) = (loaded_events, loaded_manifest) {
                     events = e;
                     manifest = m;
+                    events_dirty = false;
                 }
             }
         }
@@ -249,13 +276,19 @@ impl Store {
             events,
             index,
             manifest,
+            events_dirty,
         }
     }
 
     pub fn save(&self) {
         if let Some(dir) = cache_dir() {
-            if let Ok(t) = serde_json::to_string(&self.events) {
-                let _ = write_atomic(&dir.join("events.json"), t.as_bytes());
+            // Diagnostic cursors advance even when only unrelated Codex logs
+            // were written. Do not rewrite the large token cache for that.
+            if self.events_dirty {
+                let Ok(t) = serde_json::to_string(&self.events) else { return };
+                // Never persist a completed backfill/cursor ahead of the
+                // corresponding usage metadata if writing the cache failed.
+                if write_atomic(&dir.join("events.json"), t.as_bytes()).is_err() { return; }
             }
             if let Ok(t) = serde_json::to_string(&self.manifest) {
                 let _ = write_atomic(&dir.join("offsets.json"), t.as_bytes());
@@ -285,6 +318,7 @@ impl Store {
         let removed = self.events.len() != before;
         if removed {
             self.rebuild_index();
+            self.events_dirty = true;
         }
         removed
     }
@@ -326,8 +360,79 @@ impl Store {
         dirty
     }
 
+    fn repair_billing_metadata(&mut self) -> bool {
+        let mut pending: HashMap<String, HashMap<i64, Vec<usize>>> = HashMap::new();
+        for (index, event) in self.events.iter().enumerate() {
+            if !event.source.is_empty() && !event.id.starts_with("ag:")
+                && (!self.manifest.billing_backfilled.contains(&event.source)
+                    || !self.manifest.turn_backfilled.contains(&event.source))
+                && event.in_tok + event.cc + event.cr + event.out_tok > 0.0
+            {
+                pending.entry(event.source.clone()).or_default()
+                    .entry(event.ts_ms).or_default().push(index);
+            }
+        }
+        let mut dirty = false;
+        for (source, by_time) in pending {
+            let path = Path::new(&source);
+            let Ok(file) = fs::File::open(path) else { continue };
+            let Ok(mut state) = file_state_from_prefix(&mut std::io::empty(), path, 0) else { continue };
+            let mut complete = true;
+            for line in BufReader::new(file).split(b'\n') {
+                let Ok(line) = line else { complete = false; break };
+                let Ok(text) = std::str::from_utf8(&line) else { continue };
+                let Some(recovered) = parse_line(text, &mut state) else { continue };
+                if let Some(indices) = by_time.get(&recovered.ts_ms) {
+                    for &index in indices {
+                        let cached = &mut self.events[index];
+                        if cached.in_tok == recovered.in_tok && cached.cc == recovered.cc
+                            && cached.cr == recovered.cr && cached.out_tok == recovered.out_tok
+                            && cached.id.rsplit(':').next() == recovered.id.rsplit(':').next()
+                        {
+                            if recovered.service_tier.is_some() && (cached.service_tier != recovered.service_tier
+                                || cached.service_tier_source.is_some()) {
+                                cached.service_tier = recovered.service_tier.clone();
+                                cached.service_tier_source = None;
+                                dirty = true;
+                            }
+                            if cached.turn_id.is_empty() && !recovered.turn_id.is_empty() {
+                                cached.turn_id = recovered.turn_id.clone();
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if complete {
+                self.manifest.turn_backfilled.insert(source.clone());
+                self.manifest.billing_backfilled.insert(source);
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    fn apply_runtime_billing(&mut self) -> bool {
+        use crate::billing::TierSource;
+        let mut dirty = false;
+        for event in &mut self.events {
+            if !event.id.starts_with("tok:") { continue; }
+            // Explicit source-log metadata (including a standard fallback)
+            // always wins over the requested tier in runtime diagnostics.
+            if event.service_tier.is_some() && event.service_tier_source != Some(TierSource::CodexTurn) { continue; }
+            let tier = self.manifest.runtime_billing.tier(&event.session, &event.turn_id);
+            if tier != event.service_tier.as_deref() {
+                event.service_tier = tier.map(String::from);
+                event.service_tier_source = tier.map(|_| TierSource::CodexTurn);
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
     pub fn ingest(&mut self) -> bool {
         let mut dirty = self.repair_unknown_models();
+        dirty |= self.repair_billing_metadata();
         for root in rollout_roots() {
             if !root.exists() {
                 continue;
@@ -403,11 +508,17 @@ impl Store {
                     }
                 }
                 offset += process_until as u64;
+                self.manifest.billing_backfilled.insert(key.clone());
+                self.manifest.turn_backfilled.insert(key.clone());
                 self.manifest.files.insert(key, (size, mtime_ms, offset));
                 dirty = true;
             }
         }
-        dirty | self.ingest_antigravity()
+        dirty |= self.ingest_antigravity();
+        let runtime_dirty = codex_home().map(|home| self.manifest.runtime_billing.refresh(&home)).unwrap_or(false);
+        dirty |= self.apply_runtime_billing();
+        self.events_dirty |= dirty;
+        dirty | runtime_dirty
     }
 
     fn ingest_antigravity(&mut self) -> bool {
@@ -424,7 +535,8 @@ impl Store {
                 let key = path.to_string_lossy().to_string();
                 let Ok(meta) = fs::metadata(path) else { continue };
                 let (size, stamp) = file_stamp(&meta);
-                if self.manifest.files.get(&key).map(|(len, time, _)| (*len, *time)) == Some((size, stamp)) { continue; }
+                if self.manifest.files.get(&key).map(|(len, time, _)| (*len, *time)) == Some((size, stamp))
+                    && self.manifest.billing_backfilled.contains(&key) { continue; }
                 let Some(session) = path.strip_prefix(&root).ok().and_then(|p| p.components().next())
                     .and_then(|part| part.as_os_str().to_str()) else { continue };
                 let Ok(text) = fs::read_to_string(path) else { continue };
@@ -437,12 +549,14 @@ impl Store {
                         if previous.model != event.model || previous.in_tok != event.in_tok
                             || previous.cc != event.cc || previous.cr != event.cr || previous.out_tok != event.out_tok
                             || previous.ts_ms != event.ts_ms || previous.tools != event.tools || previous.effort != event.effort
+                            || previous.service_tier != event.service_tier
                         { self.events[index] = event; }
                     } else {
                         self.index.insert(event.id.clone(), self.events.len());
                         self.events.push(event);
                     }
                 }
+                self.manifest.billing_backfilled.insert(key.clone());
                 self.manifest.files.insert(key, (size, stamp, size));
                 dirty = true;
             }
@@ -490,15 +604,13 @@ fn parse_rate_limit(v: &serde_json::Value) -> Option<RateLimitEvent> {
     })
 }
 
-fn update_state_from_line(line: &str, state: &mut FileState) {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-        update_state_from_value(&v, state);
-    }
-}
-
 fn update_state_from_value(v: &serde_json::Value, state: &mut FileState) {
     match v.get("type").and_then(|x| x.as_str()) {
         Some("session_meta") => {
+            state.turn_id.clear();
+            state.session_tier = v.get("payload").and_then(crate::billing::from_value);
+            state.service_tier = state.session_tier.clone();
+            state.response_tier = None;
             if let Some(id) = v
                 .get("payload")
                 .and_then(|p| p.get("session_id").or_else(|| p.get("id")))
@@ -511,6 +623,9 @@ fn update_state_from_value(v: &serde_json::Value, state: &mut FileState) {
             let Some(payload) = v.get("payload") else {
                 return;
             };
+            state.turn_id = payload.get("turn_id").and_then(|v| v.as_str()).unwrap_or("").into();
+            state.service_tier = crate::billing::from_value(payload).or_else(|| state.session_tier.clone());
+            state.response_tier = None;
             let explicit_model = payload.get("model").and_then(|x| x.as_str());
             let settings_model = payload.get("collaboration_mode")
                 .and_then(|c| c.get("settings"))
@@ -534,6 +649,23 @@ fn update_state_from_value(v: &serde_json::Value, state: &mut FileState) {
                 state.effort = effort.to_string();
             }
         }
+        Some("event_msg") => {
+            let Some(payload) = v.get("payload") else { return };
+            let turn = payload.get("turn_id").and_then(|v| v.as_str()).unwrap_or("");
+            match payload.get("type").and_then(|v| v.as_str()) {
+                Some("task_started") => {
+                    state.turn_id = turn.into();
+                    state.service_tier = state.session_tier.clone();
+                    state.response_tier = None;
+                }
+                Some("task_complete" | "turn_aborted") if turn.is_empty() || turn == state.turn_id => {
+                    state.turn_id.clear();
+                    state.service_tier = state.session_tier.clone();
+                    state.response_tier = None;
+                }
+                _ => {}
+            }
+        }
         _ => {}
     }
 }
@@ -549,8 +681,24 @@ fn parse_line(line: &str, state: &mut FileState) -> Option<RawEvent> {
             update_state_from_value(&v, state);
             None
         }
-        "event_msg" => parse_event_msg(&v, state),
-        "response_item" => parse_response_item(&v, state),
+        "event_msg" => {
+            update_state_from_value(&v, state);
+            let event = parse_event_msg(&v, state);
+            if v.pointer("/payload/type").and_then(|v| v.as_str()) == Some("token_count")
+                && v.pointer("/payload/info").is_some_and(|v| !v.is_null()) {
+                state.response_tier = None;
+            }
+            event
+        }
+        "response_item" => {
+            if let Some(payload) = v.get("payload") {
+                let typ = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if payload.get("role").and_then(|v| v.as_str()) != Some("user") && !typ.ends_with("_call") {
+                    if let Some(tier) = crate::billing::from_value(payload) { state.response_tier = Some(tier); }
+                }
+            }
+            parse_response_item(&v, state)
+        }
         _ => None,
     }
 }
@@ -574,6 +722,8 @@ fn parse_event_msg(v: &serde_json::Value, state: &FileState) -> Option<RawEvent>
             id: format!("rate:{}:{ts_ms}", state.session),
             source: String::new(),
             effort: state.effort.clone(),
+            service_tier: None,
+            turn_id: String::new(), service_tier_source: None,
             rate_limit: Some(rate_limit),
         });
     };
@@ -600,6 +750,10 @@ fn parse_event_msg(v: &serde_json::Value, state: &FileState) -> Option<RawEvent>
         id: format!("tok:{session}:{total}"),
         source: String::new(),
         effort: state.effort.clone(),
+        service_tier: crate::billing::from_value(payload)
+            .or_else(|| state.response_tier.clone()).or_else(|| state.service_tier.clone()),
+        turn_id: payload.get("turn_id").and_then(|v| v.as_str()).unwrap_or(&state.turn_id).into(),
+        service_tier_source: None,
         rate_limit: parse_rate_limit(payload),
     })
 }
@@ -636,6 +790,8 @@ fn parse_response_item(v: &serde_json::Value, state: &FileState) -> Option<RawEv
         id: format!("tool:{id}"),
         source: String::new(),
         effort: state.effort.clone(),
+        service_tier: None,
+        turn_id: String::new(), service_tier_source: None,
         rate_limit: None,
     })
 }

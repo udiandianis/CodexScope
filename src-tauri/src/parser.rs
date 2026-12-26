@@ -390,8 +390,8 @@ fn compute_event(r: &RawEvent, pricing: &Pricing) -> Event {
     let model = normalize_model(&r.model);
     // price lookup uses the raw (possibly dated) id, then the normalized one
     let cost_opt = pricing
-        .cost_at(&r.model, r.in_tok, r.out_tok, r.cc, r.cr, r.ts_ms)
-        .or_else(|| pricing.cost_at(&model, r.in_tok, r.out_tok, r.cc, r.cr, r.ts_ms));
+        .cost_at_tier(&r.model, r.in_tok, r.out_tok, r.cc, r.cr, r.ts_ms, r.service_tier.as_deref())
+        .or_else(|| pricing.cost_at_tier(&model, r.in_tok, r.out_tok, r.cc, r.cr, r.ts_ms, r.service_tier.as_deref()));
     Event {
         ts,
         session: r.session.clone(),
@@ -405,6 +405,7 @@ fn compute_event(r: &RawEvent, pricing: &Pricing) -> Event {
         tools: r.tools.clone(),
     }
 }
+
 
 fn latest_rate_limits(events: &[RawEvent]) -> Option<RateLimitSnapshot> {
     let mut latest_codex: Option<(i64, &RateLimitEvent)> = None;
@@ -607,8 +608,10 @@ impl Agg {
             // model totals keep all token types so shares sum to Total tokens
             *self.model_tok.entry(e.model.clone()).or_default() += e.input + e.cache + e.output;
             *self.model_cost.entry(e.model.clone()).or_default() += e.cost;
-            // a model is "priced" if any of its messages had a known price
-            *self.model_priced.entry(e.model.clone()).or_default() |= e.priced;
+            // Keep partial unknown-tier usage visible even when other requests
+            // for the same model have a known Standard/Fast price.
+            self.model_priced.entry(e.model.clone())
+                .and_modify(|priced| *priced &= e.priced).or_insert(e.priced);
         }
         for s in &e.tools {
             self.tool_calls += 1;
