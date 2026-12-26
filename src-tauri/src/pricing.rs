@@ -41,6 +41,14 @@ pub struct ModelPrice {
 }
 
 impl ModelPrice {
+    fn cost(&self, input: f64, output: f64, cache_create: f64, cache_read: f64) -> f64 {
+        let long = self.long_context_threshold > 0.0
+            && input + cache_create + cache_read > self.long_context_threshold;
+        let (i, o, w, r) = if long {
+            (self.long_input, self.long_output, self.long_cache_create, self.long_cache_read)
+        } else { (self.input, self.output, self.cache_create, self.cache_read) };
+        input * i + output * o + cache_create * w + cache_read * r
+    }
     fn is_zero(&self) -> bool {
         self.input == 0.0
             && self.output == 0.0
@@ -52,6 +60,7 @@ impl ModelPrice {
 pub struct Pricing {
     exact: HashMap<String, ModelPrice>,
     norm: HashMap<String, ModelPrice>,
+    fast: HashMap<String, ModelPrice>,
 }
 
 /// Strip provider path prefix (after last '/') and unify version separators
@@ -64,6 +73,13 @@ fn normalize_key(s: &str) -> String {
 /// billing model. Keep other providers' names intact.
 pub(crate) fn canonical_model_id(s: &str) -> String {
     let mut model = bare(s).trim().to_lowercase();
+    // Antigravity can use an API id or the picker label in exported logs.
+    // Normalize Claude labels before the shared inference-setting suffixes.
+    if model.starts_with("claude-") || model.starts_with("claude_") || model.starts_with("claude ") {
+        model = model.replace(" (thinking)", "-thinking")
+            .split_whitespace().collect::<Vec<_>>().join("-")
+            .replace('_', "-").replace('.', "-");
+    }
     if model.starts_with("gemini-") || model.starts_with("claude-") {
         model = model.replace('_', "-");
         if model.starts_with("claude-") { model = model.replace('.', "-"); }
@@ -79,6 +95,18 @@ pub(crate) fn canonical_model_id(s: &str) -> String {
 
 fn bare(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s)
+}
+
+fn undated_model_id(model: &str) -> String {
+    let key = canonical_model_id(model);
+    if key.is_ascii() && key.len() >= 11 && key.as_bytes()[key.len() - 11] == b'-'
+        && key[key.len() - 10..].bytes().enumerate().all(|(i, c)|
+            if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() }) {
+        key[..key.len() - 11].into()
+    } else if key.is_ascii() && key.len() >= 9 && key.as_bytes()[key.len() - 9] == b'-'
+        && key[key.len() - 8..].bytes().all(|c| c.is_ascii_digit()) {
+        key[..key.len() - 9].into()
+    } else { key }
 }
 
 fn cache_dir() -> Option<PathBuf> {
@@ -158,12 +186,14 @@ impl Pricing {
         let mut p = Pricing {
             exact: HashMap::new(),
             norm: HashMap::new(),
+            fast: HashMap::new(),
         };
         // 1. OpenAI official pricing snapshot - inserted first, so it wins on
         //    conflict for OpenAI/Codex model ids.
         p.ingest_openai_official();
         p.ingest_google_official();
         p.ingest_anthropic_official();
+        p.ingest_fast_official();
         // 2. models.dev - fills gaps the official snapshot doesn't cover.
         if let Some(text) = fetch_cached("modelsdev", MODELSDEV_URL, valid_modelsdev) {
             p.ingest_modelsdev(&text);
@@ -187,10 +217,12 @@ impl Pricing {
         let mut p = Pricing {
             exact: HashMap::new(),
             norm: HashMap::new(),
+            fast: HashMap::new(),
         };
         p.ingest_openai_official();
         p.ingest_google_official();
         p.ingest_anthropic_official();
+        p.ingest_fast_official();
         p.ingest_legacy_fallbacks();
         p
     }
@@ -281,6 +313,28 @@ impl Pricing {
         for (id, m) in root {
             let Some(o) = m.as_object() else { continue };
             let g = |k: &str| o.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            // Explicit accelerated prices can fill models outside the official
+            // snapshot. A standard price alone never implies a Fast multiplier.
+            if g("input_cost_per_token_priority") > 0.0 && g("output_cost_per_token_priority") > 0.0 {
+                let mut fast = ModelPrice {
+                    input: g("input_cost_per_token_priority"),
+                    output: g("output_cost_per_token_priority"),
+                    cache_create: g("cache_creation_input_token_cost_priority"),
+                    cache_read: g("cache_read_input_token_cost_priority"),
+                    ..Default::default()
+                };
+                for (suffix, threshold) in [("272k_tokens_priority", 272_000.0), ("200k_tokens_priority", 200_000.0)] {
+                    let i = g(&format!("input_cost_per_token_above_{suffix}"));
+                    let out = g(&format!("output_cost_per_token_above_{suffix}"));
+                    if i > 0.0 && out > 0.0 {
+                        fast.long_context_threshold = threshold; fast.long_input = i; fast.long_output = out;
+                        fast.long_cache_create = g(&format!("cache_creation_input_token_cost_above_{suffix}"));
+                        fast.long_cache_read = g(&format!("cache_read_input_token_cost_above_{suffix}"));
+                        break;
+                    }
+                }
+                self.fast.entry(undated_model_id(id)).or_insert(fast);
+            }
             let price = ModelPrice {
                 input: g("input_cost_per_token"),
                 output: g("output_cost_per_token"),
@@ -327,7 +381,9 @@ impl Pricing {
             ("gpt-6-sol", tiered(2e-6, 10e-6, 2.5e-6, 0.2e-6)),
             ("gpt-6-luna", tiered(0.1e-6, 0.5e-6, 0.125e-6, 0.01e-6)),
             ("gpt-5.6", mk(5e-6, 30e-6, 0.0, 0.5e-6)),
-            ("gpt-5.6-sol", mk(5e-6, 30e-6, 0.0, 0.5e-6)),
+            ("gpt-5.6-sol", tiered(5e-6, 30e-6, 6.25e-6, 0.5e-6)),
+            ("gpt-5.6-terra", tiered(2e-6, 12e-6, 2.5e-6, 0.2e-6)),
+            ("gpt-5.6-luna", tiered(0.2e-6, 1.2e-6, 0.25e-6, 0.02e-6)),
             ("gpt-5.5", mk(5e-6, 30e-6, 0.0, 0.5e-6)),
             ("gpt-5.5-2026-04-23", mk(5e-6, 30e-6, 0.0, 0.5e-6)),
             ("gpt-5.4", mk(2.5e-6, 15e-6, 0.0, 0.25e-6)),
@@ -381,17 +437,111 @@ impl Pricing {
 
     fn ingest_anthropic_official(&mut self) {
         // https://platform.claude.com/docs/en/about-claude/pricing
-        // Standard global API rates, checked 2026-12-13. Cache writes use 5m TTL.
+        // Standard global API rates, checked 2026-12-26. Cache writes use 5m TTL.
         // Thinking tokens are already part of the output count in usage logs.
         for (model, input, output, write, cached) in [
+            ("claude-sonnet-5-6", 2.0, 10.0, 2.5, 0.1),
             ("claude-sonnet-5-5", 2.0, 10.0, 2.5, 0.1),
+            ("claude-sonnet-5", 2.0, 10.0, 2.5, 0.2),
+            ("claude-opus-5-6", 4.0, 20.0, 5.0, 0.2),
             ("claude-opus-5-5", 4.0, 20.0, 5.0, 0.2),
+            ("claude-opus-5", 5.0, 25.0, 6.25, 0.5),
+            ("claude-fable-5-2", 8.0, 40.0, 10.0, 0.2),
+            ("claude-fable-5-1", 10.0, 50.0, 12.5, 0.25),
+            ("claude-fable-5", 10.0, 50.0, 12.5, 1.0),
+            ("claude-mythos-5-2", 8.0, 40.0, 10.0, 0.2),
+            ("claude-mythos-5-1", 10.0, 50.0, 12.5, 0.25),
+            ("claude-mythos-5", 10.0, 50.0, 12.5, 1.0),
+            ("claude-opus-4-8", 5.0, 25.0, 6.25, 0.5),
+            ("claude-opus-4-7", 5.0, 25.0, 6.25, 0.5),
+            ("claude-opus-4-6", 5.0, 25.0, 6.25, 0.5),
+            ("claude-opus-4-5", 5.0, 25.0, 6.25, 0.5),
+            ("claude-opus-4-1", 15.0, 75.0, 18.75, 1.5),
+            ("claude-opus-4", 15.0, 75.0, 18.75, 1.5),
+            ("claude-sonnet-4-6", 3.0, 15.0, 3.75, 0.3),
+            ("claude-sonnet-4-5", 3.0, 15.0, 3.75, 0.3),
+            ("claude-sonnet-4", 3.0, 15.0, 3.75, 0.3),
+            ("claude-haiku-4-5", 1.0, 5.0, 1.25, 0.1),
         ] {
             self.insert(model, ModelPrice {
                 input: input / 1e6, output: output / 1e6,
                 cache_create: write / 1e6, cache_read: cached / 1e6,
                 ..Default::default()
             });
+        }
+        // Haiku 5.5 tiers by the complete prompt, including cached input.
+        // The higher tier applies to the whole request only above 100K.
+        self.insert("claude-haiku-5-5", ModelPrice {
+            input: 0.1e-6, output: 0.5e-6,
+            cache_create: 0.125e-6, cache_read: 0.01e-6,
+            long_context_threshold: 100_000.0,
+            long_input: 0.5e-6, long_output: 2.5e-6,
+            long_cache_create: 0.625e-6, long_cache_read: 0.05e-6,
+        });
+    }
+
+    fn ingest_fast_official(&mut self) {
+        // Explicit provider rates, checked 2026-12-26. Do not apply one global
+        // multiplier: GPT-5.5, GPT-4o and Gemini have different Fast premiums.
+        // https://developers.openai.com/api/docs/pricing
+        // https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing
+        // https://aistudio.google.com/docs/pricing
+        let mk = |i: f64, o: f64, w: f64, r: f64| ModelPrice {
+            input: i / 1e6, output: o / 1e6, cache_create: w / 1e6, cache_read: r / 1e6,
+            ..Default::default()
+        };
+        for (id, i, o, w, r) in [
+            ("gpt-6.3-astra", 16.0, 80.0, 20.0, 0.8),
+            ("gpt-6.2-astra", 16.0, 80.0, 20.0, 0.8),
+            ("gpt-6.2-sol", 4.0, 20.0, 5.0, 0.2),
+            ("gpt-6.1-terra", 2.0, 10.0, 2.5, 0.1),
+            ("gpt-6-luna", 0.2, 1.0, 0.25, 0.02),
+            ("gpt-6-astra", 20.0, 100.0, 25.0, 2.0),
+            ("gpt-6.1-sol", 4.0, 20.0, 5.0, 0.2),
+            ("gpt-6-sol", 4.0, 20.0, 5.0, 0.4),
+            ("gpt-5.6-sol", 10.0, 60.0, 12.5, 1.0),
+            ("gpt-5.6", 10.0, 60.0, 12.5, 1.0),
+            ("gpt-5.6-terra", 4.0, 24.0, 5.0, 0.4),
+            ("gpt-5.6-luna", 0.4, 2.4, 0.5, 0.04),
+        ] {
+            let mut p = mk(i, o, w, r);
+            p.long_context_threshold = 272_000.0;
+            p.long_input = p.input * 2.0;
+            p.long_output = p.output * 1.5;
+            p.long_cache_create = p.cache_create * 2.0;
+            p.long_cache_read = p.cache_read * 2.0;
+            self.fast.insert(id.into(), p);
+        }
+        for (id, i, o, r) in [
+            ("gpt-5.5", 12.5, 75.0, 1.25),
+            ("gpt-5.4", 5.0, 30.0, 0.5),
+            ("gpt-5.4-mini", 1.5, 9.0, 0.15),
+            ("gpt-5.2", 3.5, 28.0, 0.35),
+            ("gpt-5.1", 2.5, 20.0, 0.25),
+            ("gpt-4.1", 3.5, 14.0, 0.875),
+            ("gpt-4.1-mini", 0.7, 2.8, 0.175),
+            ("gpt-4o", 4.25, 17.0, 2.125),
+            ("gpt-4o-mini", 0.25, 1.0, 0.125),
+        ] { self.fast.insert(id.into(), mk(i, o, 0.0, r)); }
+        for (id, i, o, w, r) in [
+            ("claude-fable-5-2", 16.0, 80.0, 20.0, 0.4),
+            ("claude-mythos-5-2", 16.0, 80.0, 20.0, 0.4),
+            ("claude-opus-5-6", 8.0, 40.0, 10.0, 0.4),
+            ("claude-opus-5-5", 8.0, 40.0, 10.0, 0.4),
+            ("claude-opus-5", 10.0, 50.0, 12.5, 1.0),
+            ("gemini-4-carbon", 7.2, 36.0, 7.2, 0.36),
+            ("gemini-4-neon", 5.4, 27.0, 5.4, 0.27),
+            ("gemini-4-hydrogen", 2.7, 13.5, 2.7, 0.135),
+            ("gemini-3.8-flash", 1.35, 6.75, 1.35, 0.135),
+            ("gemini-3.7-flash", 1.35, 6.75, 1.35, 0.135),
+            ("gemini-3.6-flash", 1.35, 6.75, 1.35, 0.135),
+        ] { self.fast.insert(id.into(), mk(i, o, w, r)); }
+        for id in ["gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools"] {
+            let mut p = mk(3.6, 21.6, 3.6, 0.36);
+            p.long_context_threshold = 200_000.0;
+            p.long_input = 7.2e-6; p.long_output = 32.4e-6;
+            p.long_cache_create = 7.2e-6; p.long_cache_read = 0.72e-6;
+            self.fast.insert(id.into(), p);
         }
     }
 
@@ -442,25 +592,7 @@ impl Pricing {
         cache_create: f64,
         cache_read: f64,
     ) -> Option<f64> {
-        let p = self.lookup(model)?;
-        let long_context = p.long_context_threshold > 0.0
-            && input + cache_create + cache_read > p.long_context_threshold;
-        let (input_rate, output_rate, cache_create_rate, cache_read_rate) = if long_context {
-            (
-                p.long_input,
-                p.long_output,
-                p.long_cache_create,
-                p.long_cache_read,
-            )
-        } else {
-            (p.input, p.output, p.cache_create, p.cache_read)
-        };
-        Some(
-            input * input_rate
-                + output * output_rate
-                + cache_create * cache_create_rate
-                + cache_read * cache_read_rate,
-        )
+        Some(self.lookup(model)?.cost(input, output, cache_create, cache_read))
     }
 
     #[allow(dead_code)]
@@ -475,6 +607,40 @@ impl Pricing {
         // the request date so refreshing prices cannot rewrite old usage.
         let flash = matches!(canonical_model_id(model).as_str(),
             "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash");
+        Some(if flash && timestamp_ms >= 1_798_761_600_000 { cost * 2.0 } else { cost })
+    }
+
+    pub fn cost_at_tier(&self, model: &str, input: f64, output: f64,
+        cache_create: f64, cache_read: f64, timestamp_ms: i64, tier: Option<&str>) -> Option<f64> {
+        let tier = crate::billing::normalize_tier(tier.unwrap_or("standard"));
+        if matches!(tier.as_str(), "" | "auto" | "standard") {
+            return self.cost_at(model, input, output, cache_create, cache_read, timestamp_ms);
+        }
+        let id = undated_model_id(model);
+        if tier == "ultrafast" {
+            // March 1, 2027 00:00 Pacific = 08:00 UTC. These promotional
+            // rates are attached to the record date, not the refresh date.
+            let multiplier = match id.as_str() {
+                "gpt-6.2-astra" | "gpt-6.2-sol" => if timestamp_ms < 1_803_888_000_000 { 1.5 } else { 3.0 },
+                "gpt-6-astra" | "gpt-6.1-sol" => 3.0,
+                _ => return None,
+            };
+            let p = self.fast.get(&id)?;
+            return Some(p.cost(input, output, cache_create, cache_read) * multiplier);
+        }
+        // Anthropic Priority Tier is not the speed=fast feature. Unknown and
+        // unsupported tiers remain unpriced instead of silently using Standard.
+        if tier == "priority" && id.starts_with("claude-") { return None; }
+        if !matches!(tier.as_str(), "fast" | "priority") { return None; }
+        if matches!(id.as_str(), "gpt-5.5" | "gpt-5.4")
+            && input + cache_create + cache_read > 272_000.0 { return None; }
+        let p = self.fast.get(&id)?;
+        let long = p.long_context_threshold > 0.0
+            && input + cache_create + cache_read > p.long_context_threshold;
+        if (cache_create > 0.0 && if long { p.long_cache_create } else { p.cache_create } == 0.0)
+            || (cache_read > 0.0 && if long { p.long_cache_read } else { p.cache_read } == 0.0) { return None; }
+        let cost = p.cost(input, output, cache_create, cache_read);
+        let flash = matches!(id.as_str(), "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash");
         Some(if flash && timestamp_ms >= 1_798_761_600_000 { cost * 2.0 } else { cost })
     }
 }
@@ -533,7 +699,7 @@ mod tests {
                 1_000_000.0,
             )
             .unwrap();
-        assert!((sol - 35.5).abs() < 1e-9);
+        assert!((sol - 56.0).abs() < 1e-9);
 
         let gpt55 = pricing
             .cost("gpt-5.5", 1_000_000.0, 1_000_000.0, 0.0, 1_000_000.0)
