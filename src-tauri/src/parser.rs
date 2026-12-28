@@ -6,7 +6,7 @@ use crate::pricing::Pricing;
 use crate::store::{RateLimitEvent, RawEvent, Store};
 use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Timelike};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 // Serializes dashboard builds so the background refresh thread and the command
 // handler never touch the incremental cache files concurrently.
@@ -15,15 +15,15 @@ static BUILD_LOCK: Mutex<()> = Mutex::new(());
 // One Codex usage or tool-call event, with pricing applied.
 struct Event {
     ts: DateTime<Local>,
-    session: String,
-    model: String,
+    session: Arc<str>,
+    model: Arc<str>,
     input: f64,         // raw tokens, uncached new input only
     cache: f64,         // raw tokens, cache creation + read
     output: f64,        // raw tokens
     cost: f64,          // USD (differentiated by token type), 0 if unknown model
     priced: bool,       // whether a price was found for this model
-    effort: String,     // Codex reasoning effort from turn_context, when present
-    tools: Vec<String>, // Codex tool-call names
+    effort: Arc<str>,     // Codex reasoning effort from turn_context, when present
+    tools: Arc<[String]>, // Codex tool-call names
 }
 
 // Top-5 models keep the Codex-blue depth scale; everything beyond is uniform gray.
@@ -100,14 +100,16 @@ pub fn build_dashboard() -> Dashboard {
     let pricing = Pricing::shared();
     let mut codex_events = Vec::new();
     let mut ag_events = Vec::new();
+    let mut pool = EventPool::default();
     for raw in &store.events {
-        let event = compute_event(raw, &pricing);
+        let event = pool.compute(raw, &pricing);
         if crate::store::matches_source(raw, "antigravity") { ag_events.push(event); }
         else { codex_events.push(event); }
     }
     let account_usage = crate::account_usage::load_cached();
     let rate_limits = crate::account_usage::load_cached_rate_limits()
         .or_else(|| latest_rate_limits(&store.events));
+    drop(store);
     let mut quota_trend = crate::account_usage::load_rate_limit_history();
 
     let now = Local::now();
@@ -145,6 +147,7 @@ pub fn build_dashboard() -> Dashboard {
     source_reports.insert("antigravity".to_string(), reports(&ag_events, None));
     // Reuse the owned events for combined reports; do not clone the full Codex
     // history a second time merely to compute a different source selection.
+    let split = codex_events.len();
     let mut events = codex_events;
     events.extend(ag_events);
     let hour = report_hour(&events, now);
@@ -160,6 +163,9 @@ pub fn build_dashboard() -> Dashboard {
     // and must not replace the tray's "today" value.
     let today_tokens = day.metrics.total_tokens;
 
+    let snapshot = Arc::new(History::new(events, split, now));
+    let old = HISTORY.lock().unwrap_or_else(|e| e.into_inner()).replace(snapshot);
+    drop(old);
     Dashboard {
         hour,
         day,
@@ -177,21 +183,51 @@ pub fn build_dashboard() -> Dashboard {
     }
 }
 
+// Reuse the dashboard's priced events. Only the Arc swap takes the lock, so
+// paging never queues behind disk I/O, log ingestion or background repricing.
+struct History {
+    events: Vec<Event>,
+    split: usize,
+    now: DateTime<Local>,
+}
+
+static HISTORY: Mutex<Option<Arc<History>>> = Mutex::new(None);
+
+impl History {
+    fn new(mut events: Vec<Event>, split: usize, now: DateTime<Local>) -> Self {
+        events[..split].sort_unstable_by_key(|e| e.ts);
+        events[split..].sort_unstable_by_key(|e| e.ts);
+        Self { events, split, now }
+    }
+
+    fn window(&self, source: &str, start: i64, end: i64) -> impl Iterator<Item = &Event> {
+        let (codex, ag) = self.events.split_at(self.split);
+        fn slice(items: &[Event], start: i64, end: i64) -> &[Event] {
+            let first = items.partition_point(|e| e.ts.timestamp_millis() < start);
+            let last = items.partition_point(|e| e.ts.timestamp_millis() <= end);
+            &items[first..last]
+        }
+        let left = if source == "antigravity" { &[] } else { slice(codex, start, end) };
+        let right = if source == "codex" { &[] } else { slice(ag, start, end) };
+        left.iter().chain(right)
+    }
+}
+
+fn history() -> Arc<History> {
+    let read = || HISTORY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(snapshot) = read() { return snapshot; }
+    // Normally populated during tray setup, before any frontend request.
+    build_dashboard();
+    read().expect("dashboard publishes history")
+}
+
 /// Build one historical report using the same bucket and comparison semantics
 /// as the live dashboard. Negative offsets move backward by one selected unit;
 /// zero is the current period. The cache retains about 760 days, so offsets are
 /// clamped to the available history horizon.
 pub fn build_period_report(period: &str, offset: i32, source: &str) -> PeriodReport {
-    let _guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let store = load_store();
-    let pricing = Pricing::shared();
-    let events: Vec<Event> = store
-        .events
-        .iter()
-        .filter(|raw| crate::store::matches_source(raw, source))
-        .map(|raw| compute_event(raw, &pricing))
-        .collect();
-    let now = Local::now();
+    let snapshot = history();
+    let now = snapshot.now;
     let offset = match period {
         "Hour" => offset.clamp(-18_240, 0),
         "Day" => offset.clamp(-760, 0),
@@ -219,13 +255,24 @@ pub fn build_period_report(period: &str, offset: i32, source: &str) -> PeriodRep
             .unwrap_or(now),
         _ => now,
     };
+    // Conservative bounds cover the full previous and selected calendar
+    // periods across DST and variable month lengths. Reports trim exactly.
+    let (before, after) = match period {
+        "Hour" => (Duration::hours(2), Duration::zero()),
+        "Day" => (Duration::days(3), Duration::days(2)),
+        "Week" => (Duration::days(15), Duration::days(8)),
+        "Month" => (Duration::days(33), Duration::days(33)),
+        "Year" => (Duration::days(368), Duration::days(368)),
+        _ => (Duration::days(15), Duration::days(8)),
+    };
+    let events = snapshot.window(source, (anchor - before).timestamp_millis(), (anchor + after).timestamp_millis());
     match period {
-        "Hour" => report_hour(&events, anchor),
-        "Day" => report_day(&events, anchor),
-        "Week" => report_week(&events, anchor),
-        "Month" => report_month(&events, anchor),
-        "Year" => report_year(&events, anchor),
-        _ => report_week(&events, anchor),
+        "Hour" => report_hour(events, anchor),
+        "Day" => report_day(events, anchor),
+        "Week" => report_week(events, anchor),
+        "Month" => report_month(events, anchor),
+        "Year" => report_year(events, anchor),
+        _ => report_week(events, anchor),
     }
 }
 
@@ -235,24 +282,16 @@ pub fn build_period_report(period: &str, offset: i32, source: &str) -> PeriodRep
 pub fn build_range_report(start_ms: i64, end_ms: i64, source: &str) -> PeriodReport {
     const BUCKET_COUNT: usize = 12;
 
-    let _guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let store = load_store();
-    let pricing = Pricing::shared();
-    let events: Vec<Event> = store
-        .events
-        .iter()
-        .filter(|raw| crate::store::matches_source(raw, source))
-        .map(|raw| compute_event(raw, &pricing))
-        .collect();
-
-    let now_ms = Local::now().timestamp_millis();
+    let snapshot = history();
+    let now_ms = snapshot.now.timestamp_millis();
     let retained_start_ms = now_ms - Duration::days(760).num_milliseconds();
     let end_ms = end_ms.min(now_ms).max(retained_start_ms + 60_000);
     let start_ms = start_ms.max(retained_start_ms).min(end_ms - 60_000);
-    range_report(&events, start_ms, end_ms, BUCKET_COUNT)
+    let events = snapshot.window(source, start_ms - (end_ms - start_ms), end_ms);
+    range_report(events, start_ms, end_ms, BUCKET_COUNT)
 }
 
-fn range_report(events: &[Event], start_ms: i64, end_ms: i64, bucket_count: usize) -> PeriodReport {
+fn range_report<'a>(events: impl IntoIterator<Item = &'a Event>, start_ms: i64, end_ms: i64, bucket_count: usize) -> PeriodReport {
     let duration_ms = (end_ms - start_ms).max(60_000);
     let previous_start_ms = start_ms.saturating_sub(duration_ms);
     let mut agg = Agg::default();
@@ -260,7 +299,7 @@ fn range_report(events: &[Event], start_ms: i64, end_ms: i64, bucket_count: usiz
     let mut buckets = vec![(0.0f64, 0.0f64, 0.0f64); bucket_count];
     let mut request_buckets = vec![0.0f64; bucket_count];
     let mut cost_buckets = vec![0.0f64; bucket_count];
-    let mut session_buckets = vec![HashSet::<String>::new(); bucket_count];
+    let mut session_buckets = vec![HashSet::<&str>::new(); bucket_count];
 
     for event in events {
         let timestamp_ms = event.ts.timestamp_millis();
@@ -276,7 +315,7 @@ fn range_report(events: &[Event], start_ms: i64, end_ms: i64, bucket_count: usiz
                 request_buckets[index] += 1.0;
             }
             if !event.session.is_empty() {
-                session_buckets[index].insert(event.session.clone());
+                session_buckets[index].insert(event.session.as_ref());
             }
             cost_buckets[index] += event.cost;
         } else if timestamp_ms >= previous_start_ms && timestamp_ms < start_ms {
@@ -383,29 +422,48 @@ fn attach_local_cumulative_usage<'a>(events: impl IntoIterator<Item = &'a Event>
     }
 }
 
-fn compute_event(r: &RawEvent, pricing: &Pricing) -> Event {
-    let ts = DateTime::from_timestamp_millis(r.ts_ms)
-        .unwrap_or_default()
-        .with_timezone(&Local);
-    let model = normalize_model(&r.model);
-    // price lookup uses the raw (possibly dated) id, then the normalized one
-    let cost_opt = pricing
-        .cost_at_tier(&r.model, r.in_tok, r.out_tok, r.cc, r.cr, r.ts_ms, r.service_tier.as_deref())
-        .or_else(|| pricing.cost_at_tier(&model, r.in_tok, r.out_tok, r.cc, r.cr, r.ts_ms, r.service_tier.as_deref()));
-    Event {
-        ts,
-        session: r.session.clone(),
-        model,
-        input: r.in_tok,
-        cache: r.cc + r.cr,
-        output: r.out_tok,
-        cost: cost_opt.unwrap_or(0.0),
-        priced: cost_opt.is_some(),
-        effort: r.effort.clone(),
-        tools: r.tools.clone(),
-    }
+// Repeated labels and tool lists are shared across the retained history.
+#[derive(Default)]
+struct EventPool {
+    labels: HashSet<Arc<str>>,
+    tools: HashSet<Arc<[String]>>,
 }
 
+impl EventPool {
+    fn label(&mut self, value: &str) -> Arc<str> {
+        if let Some(label) = self.labels.get(value) { return label.clone(); }
+        let label = Arc::<str>::from(value);
+        self.labels.insert(label.clone());
+        label
+    }
+
+    fn compute(&mut self, r: &RawEvent, pricing: &Pricing) -> Event {
+        let ts = DateTime::from_timestamp_millis(r.ts_ms)
+            .unwrap_or_default()
+            .with_timezone(&Local);
+        let model = normalize_model(&r.model);
+        // price lookup uses the raw (possibly dated) id, then the normalized one
+        let cost_opt = if model.is_empty() { None } else { pricing
+            .cost_at_tier(&r.model, r.in_tok, r.out_tok, r.cc, r.cr, r.ts_ms, r.service_tier.as_deref())
+            .or_else(|| pricing.cost_at_tier(&model, r.in_tok, r.out_tok, r.cc, r.cr, r.ts_ms, r.service_tier.as_deref())) };
+        Event {
+            ts,
+            session: self.label(&r.session),
+            model: self.label(&model),
+            input: r.in_tok,
+            cache: r.cc + r.cr,
+            output: r.out_tok,
+            cost: cost_opt.unwrap_or(0.0),
+            priced: cost_opt.is_some(),
+            effort: self.label(&r.effort),
+            tools: self.tools.get(r.tools.as_slice()).cloned().unwrap_or_else(|| {
+                let list = Arc::<[String]>::from(r.tools.as_slice());
+                self.tools.insert(list.clone());
+                list
+            }),
+        }
+    }
+}
 
 fn latest_rate_limits(events: &[RawEvent]) -> Option<RateLimitSnapshot> {
     let mut latest_codex: Option<(i64, &RateLimitEvent)> = None;
@@ -457,7 +515,7 @@ fn build_profile(
 ) -> ProfileStats {
     let mut total_tokens = 0.0;
     let mut by_day: HashMap<chrono::NaiveDate, f64> = HashMap::new();
-    let mut sessions: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut sessions: HashMap<&str, (i64, i64)> = HashMap::new();
     let mut effort_counts: HashMap<String, u64> = HashMap::new();
     let mut effort_total = 0u64;
     let mut low_effort = 0u64;
@@ -470,8 +528,8 @@ fn build_profile(
             *by_day.entry(e.ts.date_naive()).or_default() += tok / 1e6;
             if !e.effort.is_empty() {
                 effort_total += 1;
-                *effort_counts.entry(e.effort.clone()).or_default() += 1;
-                if matches!(e.effort.as_str(), "none" | "minimal" | "low") {
+                *effort_counts.entry(e.effort.to_string()).or_default() += 1;
+                if matches!(e.effort.as_ref(), "none" | "minimal" | "low") {
                     low_effort += 1;
                 }
             }
@@ -479,14 +537,14 @@ fn build_profile(
         if !e.session.is_empty() {
             let ts = e.ts.timestamp_millis();
             sessions
-                .entry(e.session.clone())
+                .entry(e.session.as_ref())
                 .and_modify(|(min_ts, max_ts)| {
                     *min_ts = (*min_ts).min(ts);
                     *max_ts = (*max_ts).max(ts);
                 })
                 .or_insert((ts, ts));
         }
-        for tool in &e.tools {
+        for tool in e.tools.iter() {
             *tool_counts.entry(tool.clone()).or_default() += 1;
         }
     }
@@ -578,42 +636,42 @@ fn build_profile(
 
 // ── aggregation helpers ────────────────────────────────────────────
 #[derive(Default)]
-struct Agg {
+struct Agg<'a> {
     input: f64,
     cache: f64,
     output: f64,
     cost: f64,
     requests: u64,
-    sessions: HashSet<String>,
+    sessions: HashSet<&'a str>,
     tool_calls: u64,
-    model_tok: HashMap<String, f64>,
-    model_cost: HashMap<String, f64>,
-    model_priced: HashMap<String, bool>,
+    model_tok: HashMap<&'a str, f64>,
+    model_cost: HashMap<&'a str, f64>,
+    model_priced: HashMap<&'a str, bool>,
     tool_counts: HashMap<String, u64>,
 }
 
-impl Agg {
-    fn add(&mut self, e: &Event) {
+impl<'a> Agg<'a> {
+    fn add(&mut self, e: &'a Event) {
         self.input += e.input;
         self.cache += e.cache;
         self.output += e.output;
         self.cost += e.cost;
         if !e.session.is_empty() {
-            self.sessions.insert(e.session.clone());
+            self.sessions.insert(e.session.as_ref());
         }
         // Tool-only events carry no model (empty) — they're not LLM requests,
         // so they must not inflate request counts or the model split.
         if !e.model.is_empty() {
             self.requests += 1;
             // model totals keep all token types so shares sum to Total tokens
-            *self.model_tok.entry(e.model.clone()).or_default() += e.input + e.cache + e.output;
-            *self.model_cost.entry(e.model.clone()).or_default() += e.cost;
+            *self.model_tok.entry(e.model.as_ref()).or_default() += e.input + e.cache + e.output;
+            *self.model_cost.entry(e.model.as_ref()).or_default() += e.cost;
             // Keep partial unknown-tier usage visible even when other requests
             // for the same model have a known Standard/Fast price.
-            self.model_priced.entry(e.model.clone())
+            self.model_priced.entry(e.model.as_ref())
                 .and_modify(|priced| *priced &= e.priced).or_insert(e.priced);
         }
-        for s in &e.tools {
+        for s in e.tools.iter() {
             self.tool_calls += 1;
             *self.tool_counts.entry(s.clone()).or_default() += 1;
         }
@@ -623,13 +681,13 @@ impl Agg {
         let mut v: Vec<(String, f64, f64)> = self
             .model_tok
             .iter()
-            .map(|(k, t)| (k.clone(), *t, *self.model_cost.get(k).unwrap_or(&0.0)))
+            .map(|(k, t)| (k.to_string(), *t, *self.model_cost.get(k).unwrap_or(&0.0)))
             .collect();
         v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         v.into_iter()
             .enumerate()
             .map(|(i, (name, tok, cost))| {
-                let priced = *self.model_priced.get(&name).unwrap_or(&false);
+                let priced = *self.model_priced.get(name.as_str()).unwrap_or(&false);
                 ModelStat {
                     vendor: vendor_of(&name).to_string(),
                     tokens: (tok / 1e6 * 100.0).round() / 100.0,
@@ -688,7 +746,7 @@ fn pct_delta(cur: f64, prev: f64) -> f64 {
 }
 
 // ── Hour report: rolling 60 minutes vs the preceding 60 minutes ─────
-fn report_hour(events: &[Event], now: DateTime<Local>) -> PeriodReport {
+fn report_hour<'a>(events: impl IntoIterator<Item = &'a Event>, now: DateTime<Local>) -> PeriodReport {
     const BUCKET_MINUTES: i64 = 5;
     const BUCKET_COUNT: usize = 12;
 
@@ -699,7 +757,7 @@ fn report_hour(events: &[Event], now: DateTime<Local>) -> PeriodReport {
     let mut buckets = vec![(0.0f64, 0.0f64, 0.0f64); BUCKET_COUNT];
     let mut req_b = vec![0.0f64; BUCKET_COUNT];
     let mut cost_b = vec![0.0f64; BUCKET_COUNT];
-    let mut session_b = vec![HashSet::<String>::new(); BUCKET_COUNT];
+    let mut session_b = vec![HashSet::<&str>::new(); BUCKET_COUNT];
 
     for e in events {
         if e.ts >= start && e.ts <= now {
@@ -713,7 +771,7 @@ fn report_hour(events: &[Event], now: DateTime<Local>) -> PeriodReport {
                 req_b[idx] += 1.0;
             }
             if !e.session.is_empty() {
-                session_b[idx].insert(e.session.clone());
+                session_b[idx].insert(e.session.as_ref());
             }
             cost_b[idx] += e.cost;
         } else if e.ts >= prev_start && e.ts < start {
@@ -761,7 +819,7 @@ fn report_hour(events: &[Event], now: DateTime<Local>) -> PeriodReport {
 }
 
 // ── Year report: current calendar year vs previous calendar year ────
-fn report_year(events: &[Event], now: DateTime<Local>) -> PeriodReport {
+fn report_year<'a>(events: impl IntoIterator<Item = &'a Event>, now: DateTime<Local>) -> PeriodReport {
     let current_year = now.year();
     let previous_year = current_year - 1;
     let mut agg = Agg::default();
@@ -769,7 +827,7 @@ fn report_year(events: &[Event], now: DateTime<Local>) -> PeriodReport {
     let mut buckets = vec![(0.0f64, 0.0f64, 0.0f64); 12];
     let mut req_b = vec![0.0f64; 12];
     let mut cost_b = vec![0.0f64; 12];
-    let mut session_b = vec![HashSet::<String>::new(); 12];
+    let mut session_b = vec![HashSet::<&str>::new(); 12];
 
     for e in events {
         let year = e.ts.year();
@@ -783,7 +841,7 @@ fn report_year(events: &[Event], now: DateTime<Local>) -> PeriodReport {
                 req_b[idx] += 1.0;
             }
             if !e.session.is_empty() {
-                session_b[idx].insert(e.session.clone());
+                session_b[idx].insert(e.session.as_ref());
             }
             cost_b[idx] += e.cost;
         } else if year == previous_year {
@@ -819,7 +877,7 @@ fn report_year(events: &[Event], now: DateTime<Local>) -> PeriodReport {
 }
 
 // ── Day report: today, 24 hourly buckets ───────────────────────────
-fn report_day(events: &[Event], now: DateTime<Local>) -> PeriodReport {
+fn report_day<'a>(events: impl IntoIterator<Item = &'a Event>, now: DateTime<Local>) -> PeriodReport {
     let today = now.date_naive();
     let yesterday = today - Duration::days(1);
     let mut agg = Agg::default();
@@ -827,7 +885,7 @@ fn report_day(events: &[Event], now: DateTime<Local>) -> PeriodReport {
     let mut buckets = vec![(0.0f64, 0.0f64, 0.0f64); 24]; // (input, cache, output) M
     let mut req_b = vec![0.0f64; 24];
     let mut cost_b = vec![0.0f64; 24];
-    let mut session_b = vec![HashSet::<String>::new(); 24];
+    let mut session_b = vec![HashSet::<&str>::new(); 24];
 
     for e in events {
         let d = e.ts.date_naive();
@@ -844,7 +902,7 @@ fn report_day(events: &[Event], now: DateTime<Local>) -> PeriodReport {
                 req_b[h] += 1.0;
             }
             if !e.session.is_empty() {
-                session_b[h].insert(e.session.clone());
+                session_b[h].insert(e.session.as_ref());
             }
             cost_b[h] += e.cost;
         } else if d == yesterday {
@@ -885,7 +943,7 @@ fn report_day(events: &[Event], now: DateTime<Local>) -> PeriodReport {
 }
 
 // ── Week report: current calendar week (Mon-Sun) vs previous week ────
-fn report_week(events: &[Event], now: DateTime<Local>) -> PeriodReport {
+fn report_week<'a>(events: impl IntoIterator<Item = &'a Event>, now: DateTime<Local>) -> PeriodReport {
     let today = now.date_naive();
     // Monday of the current week (Mon=0 … Sun=6).
     let start = today - Duration::days(today.weekday().num_days_from_monday() as i64);
@@ -897,7 +955,7 @@ fn report_week(events: &[Event], now: DateTime<Local>) -> PeriodReport {
     let mut buckets = vec![(0.0f64, 0.0f64, 0.0f64); 7];
     let mut req_b = vec![0.0f64; 7];
     let mut cost_b = vec![0.0f64; 7];
-    let mut session_b = vec![HashSet::<String>::new(); 7];
+    let mut session_b = vec![HashSet::<&str>::new(); 7];
 
     for e in events {
         let d = e.ts.date_naive();
@@ -914,7 +972,7 @@ fn report_week(events: &[Event], now: DateTime<Local>) -> PeriodReport {
                     req_b[idx] += 1.0;
                 }
                 if !e.session.is_empty() {
-                    session_b[idx].insert(e.session.clone());
+                    session_b[idx].insert(e.session.as_ref());
                 }
                 cost_b[idx] += e.cost;
             }
@@ -961,7 +1019,7 @@ fn report_week(events: &[Event], now: DateTime<Local>) -> PeriodReport {
 }
 
 // ── Month report: current calendar month vs previous calendar month ──
-fn report_month(events: &[Event], now: DateTime<Local>) -> PeriodReport {
+fn report_month<'a>(events: impl IntoIterator<Item = &'a Event>, now: DateTime<Local>) -> PeriodReport {
     use chrono::NaiveDate;
     let today = now.date_naive();
     let (y, m) = (today.year(), today.month());
@@ -980,7 +1038,7 @@ fn report_month(events: &[Event], now: DateTime<Local>) -> PeriodReport {
     let mut buckets = vec![(0.0f64, 0.0f64, 0.0f64); days_in_month];
     let mut req_b = vec![0.0f64; days_in_month];
     let mut cost_b = vec![0.0f64; days_in_month];
-    let mut session_b = vec![HashSet::<String>::new(); days_in_month];
+    let mut session_b = vec![HashSet::<&str>::new(); days_in_month];
 
     for e in events {
         let d = e.ts.date_naive();
@@ -997,7 +1055,7 @@ fn report_month(events: &[Event], now: DateTime<Local>) -> PeriodReport {
                     req_b[idx] += 1.0;
                 }
                 if !e.session.is_empty() {
-                    session_b[idx].insert(e.session.clone());
+                    session_b[idx].insert(e.session.as_ref());
                 }
                 cost_b[idx] += e.cost;
             }
